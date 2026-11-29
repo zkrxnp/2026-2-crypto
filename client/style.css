@@ -210,7 +210,12 @@ textarea { resize: vertical; }
   font-family: ui-monospace, Consolas, monospace;
   letter-spacing: .5px;
 }
-.safety input { width: auto; margin: 0 4px 0 0; vertical-align: middle; }
+.safety-form { flex-basis: 100%; }
+.safety-form p { margin: 4px 0; }
+.safety-form .error:empty { min-height: 0; margin: 0; }
+.safety-controls { display: flex; gap: 8px; margin-top: 4px; align-items: center; }
+.safety-controls input { min-width: 0; max-width: 320px; }
+.safety-controls button { flex: none; }
 
 .placeholder { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; }
 

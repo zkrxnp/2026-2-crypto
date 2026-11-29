@@ -92,12 +92,21 @@ class Client:
             expect(self.page.locator("#chat-view")).to_be_visible()
 
     def _watch(self, ws):
+        self.ws = ws
         ws.on("framesent", lambda payload: self.frames.append(str(payload)))
         ws.on("framereceived", lambda payload: self.frames.append(str(payload)))
 
     def open_chat(self, peer):
         self.page.click(f'.peer[data-peer="{peer}"]')
-        expect(self.page.locator("#conv-state")).to_have_text("종단간 암호화")
+        expect(self.page.locator("#safety-number")).to_be_visible()
+
+    def confirm_safety_number(self, number):
+        self.page.fill("#peer-safety-number", number)
+        self.page.click("#verify-safety-button")
+
+    def verify_peer(self, peer):
+        self.confirm_safety_number(peer.page.locator("#safety-number").inner_text())
+        expect(self.page.locator("#conv-state")).to_have_text("종단간 암호화 · 안전 번호 확인됨")
 
     def open_tools(self):
         self.page.locator("#tools").evaluate("d => { d.open = true; }")
@@ -127,12 +136,11 @@ def test_chat_roundtrip_without_plaintext_on_wire_or_in_log(server, browser):
     bob = Client(browser, server, "bob")
 
     alice.open_chat("bob")
-    alice.send(secret1)
-    expect(alice.page.locator(".entry.out .meta").last).to_contain_text("전달됨")
-
-    # bob은 아직 대화를 열지 않았으므로 안 읽은 표시가 뜨고, 받는 순간 키를 파생해 복호화한다
-    expect(bob.page.locator('.peer[data-peer="alice"] .unread')).to_have_text("1")
     bob.open_chat("alice")
+    alice.verify_peer(bob)
+    bob.verify_peer(alice)
+    alice.send(secret1)
+    expect(alice.page.locator(".entry.out .meta").last).to_contain_text("서버 중계 완료")
     expect(bob.received()).to_have_text([secret1])
 
     bob.send(secret2)
@@ -167,12 +175,45 @@ def test_chat_roundtrip_without_plaintext_on_wire_or_in_log(server, browser):
     bob.close()
 
 
+def test_safety_number_gates_outgoing_and_incoming_messages(server, browser):
+    alice = Client(browser, server, "verify_a")
+    bob = Client(browser, server, "verify_b")
+    alice.open_chat("verify_b")
+    bob.open_chat("verify_a")
+
+    number = bob.page.locator("#safety-number").inner_text()
+    wrong_number = ("1" if number[0] == "0" else "0") + number[1:]
+    alice.confirm_safety_number(wrong_number)
+    expect(alice.page.locator("#safety-error")).to_contain_text("일치하지 않습니다")
+    expect(alice.page.locator("#message-input")).to_be_disabled()
+    expect(alice.page.locator("#send-button")).to_be_disabled()
+    alice.page.locator("#message-input").evaluate("input => { input.value = 'blocked'; }")
+    alice.page.locator("#send-form").dispatch_event("submit")
+    expect(alice.page.locator(".entry.out")).to_have_count(0)
+    assert all(json.loads(frame).get("type") != "relay" for frame in alice.frames)
+
+    bob.verify_peer(alice)
+    with alice.ws.expect_event("framereceived", lambda frame: json.loads(frame).get("type") == "message"):
+        bob.send("확인 전 메시지")
+    expect(alice.received()).to_have_count(0)
+
+    alice.confirm_safety_number(number.replace(" ", ""))
+    expect(alice.page.locator("#message-input")).to_be_enabled()
+    bob.send("확인 후 메시지")
+    expect(alice.received()).to_have_text(["확인 후 메시지"])
+
+    alice.close()
+    bob.close()
+
+
 @pytest.mark.parametrize("mode", ["ciphertext", "tag", "iv", "seq"])
 def test_tampered_message_is_discarded(server, browser, mode):
     a = Client(browser, server, f"ta_{mode}")
     b = Client(browser, server, f"tb_{mode}")
     a.open_chat(f"tb_{mode}")
     b.open_chat(f"ta_{mode}")
+    a.verify_peer(b)
+    b.verify_peer(a)
 
     a.send("변조될 메시지", tamper=mode)
     expect(b.page.locator(".entry.system.error")).to_contain_text("폐기했습니다")
@@ -192,6 +233,8 @@ def test_replayed_message_is_discarded(server, browser):
     b = Client(browser, server, "replay_b")
     a.open_chat("replay_b")
     b.open_chat("replay_a")
+    a.verify_peer(b)
+    b.verify_peer(a)
 
     a.send("한 번만 보여야 함")
     expect(b.received()).to_have_text(["한 번만 보여야 함"])
@@ -207,8 +250,11 @@ def test_peer_leaves_and_rejoins_with_new_keys(server, browser):
     a = Client(browser, server, "stay")
     b = Client(browser, server, "leaver")
     a.open_chat("leaver")
+    b.open_chat("stay")
+    a.verify_peer(b)
+    b.verify_peer(a)
     a.send("첫 세션")
-    expect(b.page.locator('.peer[data-peer="stay"] .unread')).to_have_text("1")
+    expect(b.received()).to_have_text(["첫 세션"])
     old_safety = a.page.locator("#safety-number").inner_text()
 
     b.close()
@@ -218,11 +264,14 @@ def test_peer_leaves_and_rejoins_with_new_keys(server, browser):
 
     b2 = Client(browser, server, "leaver")
     expect(a.page.locator(".entry.system.warn").last).to_contain_text("새 키로 대화")
-    expect(a.page.locator("#conv-state")).to_have_text("종단간 암호화")
+    expect(a.page.locator("#conv-state")).to_have_text("안전 번호 확인 필요")
+    expect(a.page.locator("#message-input")).to_be_disabled()
     assert a.page.locator("#safety-number").inner_text() != old_safety
 
-    a.send("두 번째 세션")
     b2.open_chat("stay")
+    a.verify_peer(b2)
+    b2.verify_peer(a)
+    a.send("두 번째 세션")
     expect(b2.received()).to_have_text(["두 번째 세션"])
     expect(b2.page.locator("#safety-number")).to_have_text(a.page.locator("#safety-number").inner_text())
     a.close()
@@ -246,6 +295,8 @@ def test_message_text_is_not_interpreted_as_html(server, browser):
     b = Client(browser, server, "xss_b")
     a.open_chat("xss_b")
     b.open_chat("xss_a")
+    a.verify_peer(b)
+    b.verify_peer(a)
 
     payload = '<img src=x onerror="document.title=\'pwned\'"><b>bold</b>'
     a.send(payload)

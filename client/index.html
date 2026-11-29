@@ -13,7 +13,7 @@
   <section id="login-view" class="login">
     <form id="login-form" class="login-card" autocomplete="off" novalidate>
       <h1>E2EE 채팅</h1>
-      <p class="muted">메시지는 이 브라우저 안에서 암호화되어 서버는 내용을 볼 수 없습니다.</p>
+      <p class="muted">상대와 안전 번호를 확인한 뒤 브라우저에서 암호화한 메시지를 보냅니다.</p>
 
       <label for="nickname">닉네임</label>
       <input id="nickname" name="nickname" maxlength="20" placeholder="2~20자, 한글/영문/숫자/_/-" required>
@@ -66,9 +66,18 @@
           <span id="conv-state" class="badge"></span>
         </div>
         <div id="safety" class="safety" hidden>
-          <span class="muted small">안전 번호</span>
+          <span class="muted small">내 화면의 안전 번호</span>
           <code id="safety-number"></code>
-          <label class="small"><input id="safety-verified" type="checkbox"> 상대 화면과 같음</label>
+          <form id="safety-form" class="safety-form" autocomplete="off" hidden>
+            <p id="safety-help" class="muted small">직접 만나거나 이미 신뢰하는 통화로 상대 화면의 번호를 확인하세요. 각자 확인을 마쳐야 하며, 확인 전에 받은 메시지는 폐기됩니다.</p>
+            <label for="peer-safety-number" class="small">상대 화면의 안전 번호</label>
+            <div class="safety-controls">
+              <input id="peer-safety-number" inputmode="numeric" maxlength="40" spellcheck="false"
+                     aria-describedby="safety-help safety-error" required>
+              <button id="verify-safety-button" type="submit">확인</button>
+            </div>
+            <p id="safety-error" class="error small" role="alert"></p>
+          </form>
         </div>
       </header>
 

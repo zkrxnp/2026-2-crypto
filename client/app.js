@@ -21,7 +21,7 @@
 
   const STATUS_LABELS = {
     sending: '전송 중',
-    delivered: '전달됨',
+    delivered: '서버 중계 완료',
     undelivered: '상대에게 전달되지 않음',
     failed: '전송 실패',
   };
@@ -50,7 +50,9 @@
     convState: $('conv-state'),
     safety: $('safety'),
     safetyNumber: $('safety-number'),
-    safetyVerified: $('safety-verified'),
+    safetyForm: $('safety-form'),
+    peerSafetyNumber: $('peer-safety-number'),
+    safetyError: $('safety-error'),
     placeholder: $('placeholder'),
     messages: $('messages'),
     sendForm: $('send-form'),
@@ -62,7 +64,7 @@
   let state = null;
 
   function newState() {
-    return { relay: null, me: null, peers: new Map(), activeId: null, connected: false };
+    return { relay: null, me: null, peers: new Map(), activeId: null, connected: false, sequences: new Map() };
   }
 
   function newPeer(id, pubB64) {
@@ -74,31 +76,52 @@
       sessionPromise: null,
       session: null,
       keyError: null,
-      sendSeq: 0,            // 다음에 보낼 seq
-      lastRecvSeq: -1,       // 마지막으로 인증에 성공한 수신 seq
       outbox: Promise.resolve(),
       inbox: Promise.resolve(),
-      verified: false,
+      verifiedSequences: null,
       lastSent: null,        // 재전송 시연용
       entries: [],
       unread: 0,
     };
   }
 
-  /** 상대가 나가거나 새 키로 들어오면 그 상대와의 세션 키와 카운터를 버린다. */
+  /** 상대가 나가거나 새 키로 들어오면 그 상대와의 세션 키와 확인 상태를 버린다. */
   function resetSession(peer) {
     peer.epoch += 1;
     peer.sessionPromise = null;
     peer.session = null;
     peer.keyError = null;
-    peer.sendSeq = 0;
-    peer.lastRecvSeq = -1;
-    peer.verified = false;
+    peer.verifiedSequences = null;
     peer.lastSent = null;
   }
 
   function activePeer() {
     return state && state.activeId ? state.peers.get(state.activeId) || null : null;
+  }
+
+  function canChat(peer, epoch = peer?.epoch) {
+    return !!(state?.connected && peer?.online && peer.verifiedSequences
+      && state.peers.get(peer.id) === peer && peer.epoch === epoch);
+  }
+
+  function verifySafetyNumber(ev) {
+    ev.preventDefault();
+    const peer = activePeer();
+    if (!state?.connected || !peer?.online || !peer.session || peer.verifiedSequences) return;
+
+    const entered = el.peerSafetyNumber.value.replace(/[\s-]/g, '');
+    if (entered !== peer.session.safetyNumber.replaceAll(' ', '')) {
+      el.safetyError.textContent = '안전 번호가 일치하지 않습니다. 신뢰하는 채널에서 상대 번호를 다시 확인하세요.';
+      return;
+    }
+
+    // 같은 키가 다시 등록돼도 이전 메시지의 재전송을 막기 위해 순번은 유지한다.
+    const publicKey = C.b64encode(C.b64decode(peer.pubB64));
+    const key = `${peer.id}|${publicKey}`;
+    if (!state.sequences.has(key)) state.sequences.set(key, { sendSeq: 0, lastRecvSeq: -1 });
+    peer.verifiedSequences = state.sequences.get(key);
+    refreshHeader(peer);
+    el.messageInput.focus();
   }
 
   // ------------------------------------------------------------------------
@@ -153,7 +176,7 @@
 
   function sendCurrent() {
     const peer = activePeer();
-    if (!peer || !peer.online || !state.connected) return;
+    if (!canChat(peer)) return;
     const text = el.messageInput.value;
     if (!text.trim()) return;
     if (text.length > C.MAX_TEXT_LENGTH) {
@@ -174,12 +197,10 @@
 
   async function deliver(relay, peer, epoch, entry) {
     try {
-      if (peer.epoch !== epoch || !peer.online) throw new Error('상대가 나가서 보내지 못했습니다');
-      const session = await getSession(peer);
-      if (peer.epoch !== epoch) throw new Error('상대 키가 바뀌어 보내지 못했습니다');
-
-      const seq = peer.sendSeq++;
-      const payload = await C.encryptMessage(session, seq, entry.text, entry.time);
+      if (!canChat(peer, epoch)) throw new Error('상대 확인 상태가 바뀌어 보내지 못했습니다');
+      const seq = peer.verifiedSequences.sendSeq++;
+      const payload = await C.encryptMessage(peer.session, seq, entry.text, entry.time);
+      if (!canChat(peer, epoch)) throw new Error('상대 확인 상태가 바뀌어 보내지 못했습니다');
       const wirePayload = entry.tamper ? tamperPayload(payload, entry.tamper) : payload;
       if (!entry.tamper) peer.lastSent = wirePayload;
       entry.wire = { type: 'relay', to: peer.id, payload: wirePayload };
@@ -198,20 +219,26 @@
   /** 검증 도구: 이미 보낸 정상 봉투를 한 번 더 보낸다. 수신 측은 seq로 걸러야 한다. */
   function replayLast() {
     const peer = activePeer();
-    if (!peer || !peer.online || !peer.lastSent || !state.connected) return;
+    if (!canChat(peer) || !peer.lastSent) return;
     const payload = peer.lastSent;
+    const epoch = peer.epoch;
     const entry = {
       kind: 'system',
       level: 'warn',
-      text: `마지막 메시지(seq ${payload.seq})를 그대로 다시 보냈습니다. 재전송 공격 시연입니다.`,
+      text: `마지막 메시지(seq ${payload.seq}) 재전송을 요청했습니다.`,
       wire: { type: 'relay', to: peer.id, payload },
     };
     addEntry(peer, entry);
     const relay = state.relay;
-    peer.outbox = peer.outbox.then(() => relay.relay(peer.id, payload).catch((err) => {
-      entry.text += ` (전송 실패: ${err.message})`;
-      updateEntry(entry);
-    }));
+    peer.outbox = peer.outbox.then(async () => {
+      try {
+        if (!canChat(peer, epoch)) throw new Error('상대 확인 상태가 바뀌었습니다');
+        await relay.relay(peer.id, payload);
+      } catch (err) {
+        entry.text += ` (전송 실패: ${err.message})`;
+        updateEntry(entry);
+      }
+    });
   }
 
   // ------------------------------------------------------------------------
@@ -220,28 +247,18 @@
 
   function onMessage(frame) {
     const peer = state.peers.get(frame.from);
-    if (!peer) return; // 서버가 접속을 알리지 않은 발신자
-    peer.inbox = peer.inbox.then(() => receive(peer, frame));
+    if (!canChat(peer)) return;
+    const epoch = peer.epoch;
+    peer.inbox = peer.inbox.then(() => receive(peer, epoch, frame));
   }
 
-  async function receive(peer, frame) {
-    let session;
-    try {
-      session = await getSession(peer);
-    } catch (err) {
-      addEntry(peer, {
-        kind: 'system',
-        level: 'error',
-        text: `${peer.id}님의 공개키에 문제가 있어 메시지를 복호화할 수 없습니다. ${err.message}`,
-        wire: frame,
-      });
-      return;
-    }
-
+  async function receive(peer, epoch, frame) {
+    if (!canChat(peer, epoch)) return;
     let msg;
     try {
-      msg = await C.decryptMessage(session, frame.payload);
+      msg = await C.decryptMessage(peer.session, frame.payload);
     } catch (err) {
+      if (!canChat(peer, epoch)) return;
       // 인증 전에는 아무것도 표시하지 않는다
       addEntry(peer, {
         kind: 'system',
@@ -251,18 +268,20 @@
       });
       return;
     }
+    if (!canChat(peer, epoch)) return;
 
     // 인증에 성공한 seq만 기준값을 올린다. 그래야 seq를 위조해도 기준값을 밀어낼 수 없다.
-    if (frame.payload.seq <= peer.lastRecvSeq) {
+    const sequences = peer.verifiedSequences;
+    if (frame.payload.seq <= sequences.lastRecvSeq) {
       addEntry(peer, {
         kind: 'system',
         level: 'warn',
-        text: `재전송된 메시지를 감지해 폐기했습니다 (seq ${frame.payload.seq}, 마지막으로 받은 seq ${peer.lastRecvSeq}).`,
+        text: `재전송된 메시지를 감지해 폐기했습니다 (seq ${frame.payload.seq}, 마지막으로 받은 seq ${sequences.lastRecvSeq}).`,
         wire: frame,
       });
       return;
     }
-    peer.lastRecvSeq = frame.payload.seq;
+    sequences.lastRecvSeq = frame.payload.seq;
     addEntry(peer, { kind: 'in', text: msg.text, time: msg.sent_at, wire: frame });
   }
 
@@ -473,6 +492,11 @@
   function selectPeer(id) {
     const peer = state.peers.get(id);
     if (!peer) return;
+    if (state.activeId !== id) {
+      el.safetyForm.reset();
+      el.safetyError.textContent = '';
+      el.messageInput.value = '';
+    }
     state.activeId = id;
     peer.unread = 0;
     renderPeers();
@@ -494,7 +518,7 @@
   }
 
   function refreshHeader(peer) {
-    if (!peer || !state || peer.id !== state.activeId) return;
+    if (!peer || peer !== activePeer()) return;
     el.convName.textContent = peer.id;
 
     let label;
@@ -506,8 +530,9 @@
       label = '키 오류';
       cls = 'bad';
     } else if (peer.session) {
-      label = peer.verified ? '종단간 암호화 · 안전 번호 확인됨' : '종단간 암호화';
-      cls = 'ok';
+      const verified = !!peer.verifiedSequences;
+      label = verified ? '종단간 암호화 · 안전 번호 확인됨' : '안전 번호 확인 필요';
+      cls = verified ? 'ok' : 'pending';
     } else {
       label = '키 계산 중';
       cls = 'pending';
@@ -517,22 +542,26 @@
 
     const showSafety = !!(peer.session && peer.online);
     el.safety.hidden = !showSafety;
-    if (showSafety) {
-      el.safetyNumber.textContent = peer.session.safetyNumber;
-      el.safetyVerified.checked = peer.verified;
+    el.safetyNumber.textContent = showSafety ? peer.session.safetyNumber : '';
+    el.safetyForm.hidden = !showSafety || !!peer.verifiedSequences;
+    if (el.safetyForm.hidden) {
+      el.safetyForm.reset();
+      el.safetyError.textContent = '';
     }
     updateComposer();
   }
 
   function updateComposer() {
     const peer = activePeer();
-    const canSend = !!(peer && peer.online && !peer.keyError && state.connected);
+    const canSend = canChat(peer);
     el.messageInput.disabled = !canSend;
     el.sendButton.disabled = !canSend;
     el.replayButton.disabled = !(canSend && peer.lastSent);
     el.messageInput.placeholder = canSend
       ? '메시지 입력 (Enter 전송, Shift+Enter 줄바꿈)'
-      : '지금은 메시지를 보낼 수 없습니다';
+      : peer?.online && peer.session
+        ? '안전 번호를 확인하면 메시지를 보낼 수 있습니다'
+        : '지금은 메시지를 보낼 수 없습니다';
   }
 
   function metaText(entry) {
@@ -622,12 +651,7 @@
         sendCurrent();
       }
     });
-    el.safetyVerified.addEventListener('change', () => {
-      const peer = activePeer();
-      if (!peer || !peer.session) return;
-      peer.verified = el.safetyVerified.checked;
-      refreshHeader(peer);
-    });
+    el.safetyForm.addEventListener('submit', verifySafetyNumber);
     el.nickname.focus();
   }
 
