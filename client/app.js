@@ -10,6 +10,7 @@
   'use strict';
 
   const C = window.E2EECrypto;
+  const A = window.PeerAuth;
   const H = window.ChatHistory;
   const NICK_RE = /^[A-Za-z0-9_\-가-힣]{2,20}$/; // server.py NICK_RE와 같음
   const HISTORY_PREFIX = 'e2ee-chat/history/v1/';
@@ -36,6 +37,10 @@
     nickname: $('nickname'),
     serverUrl: $('server-url'),
     certificate: $('certificate'),
+    authMode: $('auth-mode'),
+    identityFiles: $('identity-files'),
+    signingKey: $('signing-key'),
+    trustList: $('trust-list'),
     loginButton: $('login-button'),
     loginError: $('login-error'),
     chatView: $('chat-view'),
@@ -89,10 +94,13 @@
     return { relay: null, me: null, peers: new Map(), activeId: null, connected: false, sequences: new Map() };
   }
 
-  function newPeer(id, pubB64) {
+  function newPeer(id, pubB64, certificate) {
     return {
       id,
       pubB64,
+      certificate,
+      auth: null,
+      authError: null,
       online: true,
       epoch: 0,              // 상대 공개키가 바뀔 때마다 증가
       sessionPromise: null,
@@ -111,6 +119,8 @@
   function resetSession(peer) {
     peer.epoch += 1;
     peer.sessionPromise = null;
+    peer.auth = null;
+    peer.authError = null;
     peer.session = null;
     peer.keyError = null;
     peer.verifiedSequences = null;
@@ -123,13 +133,16 @@
 
   function canChat(peer, epoch = peer?.epoch) {
     return !!(state?.connected && peer?.online && peer.verifiedSequences
-      && state.peers.get(peer.id) === peer && peer.epoch === epoch);
+      && state.peers.get(peer.id) === peer && peer.epoch === epoch
+      && (!state.me.identity || (
+        A.isCurrent(state.me.identity.record) && A.isCurrent(state.me.identity.records.get(peer.id))
+      )));
   }
 
   function verifySafetyNumber(ev) {
     ev.preventDefault();
     const peer = activePeer();
-    if (!state?.connected || !peer?.online || !peer.session || peer.verifiedSequences) return;
+    if (!state?.connected || state.me.identity || !peer?.online || !peer.session || peer.verifiedSequences) return;
 
     const entered = el.peerSafetyNumber.value.replace(/[\s-]/g, '');
     if (entered !== peer.session.safetyNumber.replaceAll(' ', '')) {
@@ -137,13 +150,98 @@
       return;
     }
 
+    enableChat(peer, 0);
+    el.messageInput.focus();
+  }
+
+  function enableChat(peer, firstSeq) {
     // 같은 키가 다시 등록돼도 이전 메시지의 재전송을 막기 위해 순번은 유지한다.
     const publicKey = C.b64encode(C.b64decode(peer.pubB64));
     const key = `${peer.id}|${publicKey}`;
-    if (!state.sequences.has(key)) state.sequences.set(key, { sendSeq: 0, lastRecvSeq: -1 });
+    if (!state.sequences.has(key)) state.sequences.set(key, { sendSeq: firstSeq, lastRecvSeq: firstSeq - 1 });
     peer.verifiedSequences = state.sequences.get(key);
     refreshHeader(peer);
-    el.messageInput.focus();
+  }
+
+  function preparePeer(peer) {
+    const task = state.me.identity ? startAuthentication(peer) : getSession(peer);
+    task.catch(() => {});
+  }
+
+  function authIsCurrent(connection, peer, epoch) {
+    return state === connection && connection.connected && peer.online
+      && connection.peers.get(peer.id) === peer && peer.epoch === epoch;
+  }
+
+  function startAuthentication(peer) {
+    if (peer.auth) return peer.auth;
+    const connection = state;
+    const epoch = peer.epoch;
+    const { me, relay } = connection;
+    const identity = me.identity;
+    const current = () => authIsCurrent(connection, peer, epoch);
+    peer.auth = (async () => {
+      const { record, verifyKey } = await A.trustedCertificate(identity.records, peer.id, peer.certificate);
+      if (!current()) return null;
+      const session = await getSession(peer);
+      if (!current()) return null;
+      const local = { id: me.id, publicKey: me.publicB64, fingerprint: identity.record.fingerprint, nonce: A.challenge() };
+      const remote = {
+        id: peer.id,
+        publicKey: C.b64encode(C.b64decode(peer.pubB64)),
+        fingerprint: record.fingerprint,
+        nonce: null,
+      };
+      const send = async (seq, text) => {
+        const payload = await C.encryptMessage(session, seq, text, 0, 'peer-auth');
+        if (!current()) return false;
+        return (await relay.relay(peer.id, payload)).delivered;
+      };
+      if (!await send(A.HELLO_SEQ, local.nonce)) {
+        throw new Error('상대에게 인증 요청을 보낼 수 없습니다.');
+      }
+      return { session, local, remote, record, verifyKey, send, sentProof: false };
+    })().catch((error) => {
+      if (current()) {
+        peer.authError = error.message;
+        refreshHeader(peer);
+      }
+      return null;
+    });
+    return peer.auth;
+  }
+
+  async function receiveAuthentication(connection, peer, epoch, payload) {
+    const current = () => authIsCurrent(connection, peer, epoch);
+    if (!current() || peer.verifiedSequences || typeof payload.ciphertext !== 'string' || payload.ciphertext.length > 512) return;
+    try {
+      const auth = await startAuthentication(peer);
+      if (!auth || !current()) return;
+      const { text } = await C.decryptMessage(auth.session, payload, 'peer-auth');
+      if (!current()) return;
+      if (payload.seq === A.HELLO_SEQ) {
+        if (auth.remote.nonce || !A.validChallenge(text)) return;
+        auth.remote.nonce = text;
+        const proof = await A.sign(connection.me.identity.privateKey, auth.local, auth.remote);
+        auth.sentProof = await auth.send(A.PROOF_SEQ, proof);
+        if (!auth.sentProof) throw new Error('상대에게 서명을 보낼 수 없습니다.');
+        return;
+      }
+      if (!auth.sentProof || !auth.remote.nonce || !A.isCurrent(auth.record)
+          || !A.isCurrent(connection.me.identity.record)
+          || !await A.verify(auth.verifyKey, text, auth.remote, auth.local)) {
+        throw new Error('상대의 임시 키 서명을 확인할 수 없습니다.');
+      }
+      if (current()) {
+        peer.authError = null;
+        enableChat(peer, A.PROOF_SEQ + 1);
+      }
+    } catch {
+      if (current()) {
+        peer.authError = '상대의 임시 키 서명을 확인할 수 없습니다.';
+        refreshHeader(peer);
+      }
+    }
   }
 
   // ------------------------------------------------------------------------
@@ -268,9 +366,15 @@
   // ------------------------------------------------------------------------
 
   function onMessage(frame) {
+    const connection = state;
     const peer = state.peers.get(frame.from);
-    if (!canChat(peer)) return;
+    if (!peer?.online) return;
     const epoch = peer.epoch;
+    if (connection.me.identity && (frame.payload.seq === A.HELLO_SEQ || frame.payload.seq === A.PROOF_SEQ)) {
+      peer.inbox = peer.inbox.then(() => receiveAuthentication(connection, peer, epoch, frame.payload));
+      return;
+    }
+    if (!connection.me.identity && !canChat(peer)) return;
     peer.inbox = peer.inbox.then(() => receive(peer, epoch, frame));
   }
 
@@ -311,30 +415,31 @@
   // 접속자 변화
   // ------------------------------------------------------------------------
 
-  function onPeerOnline({ id, pubkey }) {
+  function onPeerOnline({ id, pubkey, certificate }) {
     // ID는 HKDF info와 AAD에 '|' 구분자로 들어가므로 서버 규칙에 맞는 ID만 받는다
     if (id === state.me.id || !NICK_RE.test(id)) return;
     let peer = state.peers.get(id);
     if (!peer) {
-      peer = newPeer(id, pubkey);
+      peer = newPeer(id, pubkey, certificate);
       state.peers.set(id, peer);
     } else {
       const keyChanged = peer.pubB64 !== pubkey;
       resetSession(peer);
       peer.pubB64 = pubkey;
+      peer.certificate = certificate;
       peer.online = true;
       addEntry(peer, {
         kind: 'system',
         level: keyChanged ? 'warn' : 'info',
         text: keyChanged
-          ? `${id}님이 다시 접속했습니다. 새 키로 대화하므로 안전 번호를 다시 확인하세요.`
+          ? `${id}님이 다시 접속했습니다. 새 키로 대화하려면 상대를 다시 확인해야 합니다.`
           : `${id}님이 다시 접속했습니다.`,
       });
     }
     renderPeers();
     if (peer.id === state.activeId) {
       refreshHeader(peer);
-      getSession(peer).catch(() => {});
+      preparePeer(peer);
     }
   }
 
@@ -361,6 +466,7 @@
       resetSession(peer);
     }
     state.me.keyPair = null;
+    state.me.identity = null;
     setConnStatus(false, '연결 끊김');
     showBanner(`서버와 연결이 끊어졌습니다: ${reason}. 다시 접속하면 새 키 쌍으로 시작합니다.`, 'error', true);
     renderPeers();
@@ -394,6 +500,7 @@
     if (el.loginButton.disabled) return;
     const nickname = el.nickname.value.trim();
     const url = el.serverUrl.value.trim();
+    const authMode = el.authMode.value;
     if (!NICK_RE.test(nickname)) {
       el.loginError.textContent = '닉네임은 2~20자의 한글, 영문, 숫자, _, - 만 쓸 수 있습니다.';
       return;
@@ -409,9 +516,18 @@
     const s = newState();
     try {
       const certificate = await readCertificate(el.certificate.files[0]);
+      let identity = null;
+      if (authMode === 'certificate') {
+        const key = el.signingKey.files[0];
+        const trust = el.trustList.files[0];
+        if (!key || !trust || key.size > 4096 || trust.size > 65536) {
+          throw new Error('서명 개인키와 신뢰 목록 파일을 확인하세요.');
+        }
+        identity = await A.loadIdentity(nickname, certificate, await key.text(), await trust.text());
+      }
       const keyPair = await C.generateKeyPair();
       const publicRaw = await C.exportPublicKey(keyPair.publicKey);
-      s.me = { id: nickname, keyPair, publicRaw, publicB64: C.b64encode(publicRaw) };
+      s.me = { id: nickname, keyPair, publicRaw, publicB64: C.b64encode(publicRaw), identity };
       s.relay = new RelayClient();
       s.relay
         .on('peer_online', (d) => state === s && onPeerOnline(d))
@@ -424,13 +540,14 @@
       state = s;
       state.connected = true;
       for (const u of users) {
-        if (u.id !== nickname && NICK_RE.test(u.id)) state.peers.set(u.id, newPeer(u.id, u.pubkey));
+        if (u.id !== nickname && NICK_RE.test(u.id)) state.peers.set(u.id, newPeer(u.id, u.pubkey, u.certificate));
       }
       enterChat();
     } catch (err) {
       if (s.relay) s.relay.close();
       el.loginError.textContent = err.message;
     } finally {
+      el.signingKey.value = '';
       el.loginButton.disabled = false;
       el.loginButton.textContent = '접속';
     }
@@ -440,6 +557,7 @@
     if (!state) return;
     const s = state;
     state = null; // 이후 도착하는 이벤트는 무시된다
+    s.me.identity = null;
     s.relay.close('나가기');
     showLogin(s.me.id);
   }
@@ -677,7 +795,7 @@
     peer.unread = 0;
     renderPeers();
     renderConversation();
-    if (peer.online && state.connected) getSession(peer).catch(() => {});
+    if (peer.online && state.connected) preparePeer(peer);
     el.messageInput.focus();
   }
 
@@ -702,9 +820,13 @@
     if (!peer.online) {
       label = '오프라인';
       cls = 'off';
-    } else if (peer.keyError) {
-      label = '키 오류';
+    } else if (peer.authError || peer.keyError) {
+      label = peer.authError || '키 오류';
       cls = 'bad';
+    } else if (state.me.identity) {
+      const verified = canChat(peer);
+      label = verified ? '종단간 암호화 · 인증서 확인됨' : '인증서 서명 확인 대기';
+      cls = verified ? 'ok' : 'pending';
     } else if (peer.session) {
       const verified = !!peer.verifiedSequences;
       label = verified ? '종단간 암호화 · 안전 번호 확인됨' : '안전 번호 확인 필요';
@@ -716,7 +838,7 @@
     el.convState.textContent = label;
     el.convState.className = `badge ${cls}`;
 
-    const showSafety = !!(peer.session && peer.online);
+    const showSafety = !!(!state.me.identity && peer.session && peer.online);
     el.safety.hidden = !showSafety;
     el.safetyNumber.textContent = showSafety ? peer.session.safetyNumber : '';
     el.safetyForm.hidden = !showSafety || !!peer.verifiedSequences;
@@ -736,7 +858,8 @@
     el.saveHistory.disabled = !peer?.entries.some(canArchive);
     el.messageInput.placeholder = canSend
       ? '메시지 입력 (Enter 전송, Shift+Enter 줄바꿈)'
-      : peer?.online && peer.session
+      : state?.me.identity ? '인증서 서명 확인 후 메시지를 보낼 수 있습니다'
+        : peer?.online && peer.session
         ? '안전 번호를 확인하면 메시지를 보낼 수 있습니다'
         : '지금은 메시지를 보낼 수 없습니다';
   }
@@ -817,6 +940,9 @@
     }
 
     el.loginForm.addEventListener('submit', login);
+    el.authMode.addEventListener('change', () => {
+      el.identityFiles.hidden = el.authMode.value !== 'certificate';
+    });
     el.logoutButton.addEventListener('click', logout);
     el.replayButton.addEventListener('click', replayLast);
     el.sendForm.addEventListener('submit', (ev) => {
