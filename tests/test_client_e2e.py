@@ -22,6 +22,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from test_server import make_certificate
 
 playwright_api = pytest.importorskip("playwright.sync_api")
 expect = playwright_api.expect
@@ -45,6 +46,7 @@ def server(tmp_path_factory):
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "server:app", "--host", "127.0.0.1", "--port", str(port)],
         cwd=ROOT, stdout=log_file, stderr=subprocess.STDOUT,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     deadline = time.time() + 15
     while True:
@@ -75,7 +77,7 @@ def browser():
 class Client:
     """브라우저 창 하나 = 사용자 한 명. 오간 WebSocket 프레임과 페이지 오류를 모은다."""
 
-    def __init__(self, browser, server, nickname, expect_ok=True):
+    def __init__(self, browser, server, nickname, expect_ok=True, certificate_id=None):
         self.context = browser.new_context()
         self.page = self.context.new_page()
         self.frames: list[str] = []
@@ -87,6 +89,11 @@ class Client:
         self.page.goto(CLIENT_URL)
         self.page.fill("#nickname", nickname)
         self.page.fill("#server-url", server["ws"])
+        self.certificate = make_certificate(certificate_id or nickname)
+        self.page.set_input_files("#certificate", {
+            "name": "user.pem", "mimeType": "application/x-pem-file",
+            "buffer": self.certificate.encode("ascii"),
+        })
         self.page.click("#login-button")
         if expect_ok:
             expect(self.page.locator("#chat-view")).to_be_visible()
@@ -154,6 +161,9 @@ def test_chat_roundtrip_without_plaintext_on_wire_or_in_log(server, browser):
     assert '"relay"' in wire and '"ciphertext"' in wire
     assert "alice" in wire
     assert secret1 not in wire and secret2 not in wire
+    register = next(frame for frame in map(json.loads, alice.frames) if frame["type"] == "register")
+    assert register["certificate"] == alice.certificate
+    assert set(register) == {"type", "id", "pubkey", "certificate"}
 
     # 단순 base64 인코딩 같은 가짜 암호화도 걸러내도록 암호문 필드를 풀어서도 확인한다
     ciphertexts = [
@@ -288,6 +298,78 @@ def test_login_errors(server, browser):
     expect(second.page.locator("#login-error")).to_contain_text("2~20자")
     first.close()
     second.close()
+
+
+def test_certificate_must_match_registration_id(server, browser):
+    client = Client(browser, server, "cert_user", expect_ok=False, certificate_id="another_user")
+    expect(client.page.locator("#login-error")).to_contain_text("SAN 사용자 ID")
+    expect(client.page.locator("#chat-view")).to_be_hidden()
+    client.close()
+
+
+def test_private_key_file_is_rejected_locally(server, browser):
+    page = browser.new_page()
+    sockets = []
+    page.on("websocket", lambda ws: sockets.append(ws))
+    page.goto(CLIENT_URL)
+    page.fill("#nickname", "cert_user")
+    page.fill("#server-url", server["ws"])
+    page.set_input_files("#certificate", {
+        "name": "wrong.pem", "mimeType": "application/x-pem-file",
+        "buffer": b"-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n",
+    })
+    page.click("#login-button")
+    expect(page.locator("#login-error")).to_contain_text("공개 인증서")
+    assert sockets == []
+    page.close()
+
+
+def test_history_is_opt_in_encrypted_and_can_be_deleted(server, browser):
+    a = Client(browser, server, "archive_a")
+    b = Client(browser, server, "archive_b")
+    a.open_chat("archive_b")
+    b.open_chat("archive_a")
+    a.verify_peer(b)
+    b.verify_peer(a)
+    message = "저장 내용 <b>HTML 아님</b> E2EE-history-7fc3"
+    password = "archive-only passphrase 42"
+    b.send(message)
+    expect(a.received()).to_have_text([message])
+    assert a.page.evaluate("localStorage.length") == 0
+
+    a.page.click("#save-history-button")
+    a.page.fill("#history-password", password)
+    a.page.fill("#history-confirm", password)
+    a.page.click("#history-submit")
+    expect(a.page.locator("#history-status")).to_contain_text("암호화해 저장했습니다")
+    stored = a.page.evaluate("Object.entries(localStorage)")
+    assert len(stored) == 1
+    data = json.dumps(stored, ensure_ascii=False)
+    assert all(value not in data for value in (message, "archive_a", "archive_b", password))
+    assert all(password not in frame for frame in a.frames)
+
+    a.page.reload()
+    a.page.click("#login-history-button")
+    expect(a.page.locator("#history-record option")).to_have_count(1)
+    a.page.fill("#history-password", "incorrect passphrase 84")
+    a.page.click("#history-submit")
+    expect(a.page.locator("#history-status")).to_contain_text("열 수 없습니다")
+    expect(a.page.locator("#history-preview")).to_be_empty()
+
+    a.page.fill("#history-password", password)
+    a.page.click("#history-submit")
+    expect(a.page.locator("#history-preview")).to_contain_text(message)
+    assert a.page.locator("#history-preview b").count() == 0
+
+    a.page.once("dialog", lambda dialog: dialog.accept())
+    a.page.click("#history-delete")
+    expect(a.page.locator("#history-preview")).to_be_empty()
+    a.page.reload()
+    a.page.click("#login-history-button")
+    expect(a.page.locator("#history-record option")).to_have_count(0)
+    assert a.page.evaluate("localStorage.length") == 0
+    a.close()
+    b.close()
 
 
 def test_message_text_is_not_interpreted_as_html(server, browser):

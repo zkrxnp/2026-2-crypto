@@ -3,14 +3,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
 
 # --------------------------------------------------------------------------
 # 설정
@@ -18,11 +22,13 @@ from fastapi.responses import FileResponse, JSONResponse
 
 MAX_FRAME_BYTES = 128 * 1024        # WebSocket 프레임 상한
 MAX_PUBKEY_LEN = 512                # base64 공개키 길이 상한 (P-256 raw = 88자)
+MAX_CERTIFICATE_LEN = 16 * 1024     # PEM 인증서 길이 상한
 MAX_CIPHERTEXT_LEN = 64 * 1024      # base64 암호문 길이 상한
 MAX_IV_LEN = 64                     # base64 IV 길이 상한 (12바이트 -> 16자)
 
 NICK_RE = re.compile(r"^[A-Za-z0-9_\-가-힣]{2,20}$")
 B64_RE = re.compile(r"^[A-Za-z0-9+/_\-]+={0,2}$")   # base64 / base64url 모두 허용
+CERTIFICATE_ID_URI_PREFIX = "urn:e2ee-chat:user:"
 
 # relay 봉투에서 허용되는 필드. 이 집합 밖의 키가 하나라도 있으면 거부한다.
 ENVELOPE_REQUIRED = {"ciphertext", "iv"}
@@ -46,6 +52,7 @@ class Client:
     ws: WebSocket
     cid: str
     pubkey: str                       # base64 (서버는 '전달'만 하고 쓰지 않는다)
+    certificate: str                  # PEM (서버는 신뢰 체인을 검증하지 않고 전달만 한다)
     joined_at: float = field(default_factory=time.time)
     # 여러 코루틴이 같은 소켓에 동시에 send 하는 것을 막는다
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -73,7 +80,7 @@ class Hub:
 
     def roster(self, exclude: str | None = None) -> list[dict[str, str]]:
         return [
-            {"id": c.cid, "pubkey": c.pubkey}
+            {"id": c.cid, "pubkey": c.pubkey, "certificate": c.certificate}
             for c in self._clients.values()
             if c.cid != exclude
         ]
@@ -117,6 +124,41 @@ def want_b64(value: Any, field_name: str, max_len: int) -> str:
     if not B64_RE.match(value):
         raise ProtocolError(f"{field_name}: base64 형식이 아닙니다")
     return value
+
+
+def validate_certificate(value: Any, cid: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ProtocolError("certificate: PEM 문자열이어야 합니다")
+    try:
+        encoded = value.encode("ascii")
+    except UnicodeEncodeError as e:
+        raise ProtocolError("certificate: ASCII PEM 형식이어야 합니다") from e
+    if len(encoded) > MAX_CERTIFICATE_LEN:
+        raise ProtocolError(f"certificate: 너무 깁니다 (>{MAX_CERTIFICATE_LEN} bytes)")
+
+    normalized = encoded.replace(b"\r\n", b"\n")
+    try:
+        certificate = x509.load_pem_x509_certificate(normalized)
+    except ValueError as e:
+        raise ProtocolError("certificate: 올바른 단일 PEM 인증서가 아닙니다") from e
+
+    # 표준 단일 PEM으로 제한해 여러 인증서나 뒤에 붙은 데이터를 거부한다.
+    if certificate.public_bytes(Encoding.PEM) != normalized:
+        raise ProtocolError("certificate: 표준 단일 PEM 형식이어야 합니다")
+
+    try:
+        san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound as e:
+        raise ProtocolError("certificate: Subject Alternative Name이 필요합니다") from e
+
+    identity_uris = [
+        uri for uri in san.get_values_for_type(x509.UniformResourceIdentifier)
+        if uri.startswith(CERTIFICATE_ID_URI_PREFIX)
+    ]
+    expected_uri = CERTIFICATE_ID_URI_PREFIX + quote(cid, safe="-_")
+    if identity_uris != [expected_uri]:
+        raise ProtocolError("certificate: SAN 사용자 ID가 등록 ID와 일치하지 않습니다")
+    return normalized.decode("ascii")
 
 
 def validate_envelope(payload: Any) -> dict[str, Any]:
@@ -169,7 +211,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         # 2) 메인 루프
         while True:
             raw = await ws.receive_text()
-            if len(raw) > MAX_FRAME_BYTES:
+            if len(raw.encode("utf-8")) > MAX_FRAME_BYTES:
                 await reject(ws, "frame too large")
                 continue
             try:
@@ -194,10 +236,19 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
 
 async def handle_registration(ws: WebSocket) -> Client | None:
-    """최초 등록: 닉네임 + 공개키를 받는다."""
+    """최초 등록: 닉네임 + 공개키 + ID가 결합된 인증서를 받는다."""
     try:
-        first = json.loads(await ws.receive_text())
+        raw = await ws.receive_text()
     except (json.JSONDecodeError, WebSocketDisconnect):
+        await ws.close(code=4000, reason="register 실패")
+        return None
+
+    if len(raw.encode("utf-8")) > MAX_FRAME_BYTES:
+        await ws.close(code=4005, reason="등록 프레임이 너무 큽니다")
+        return None
+    try:
+        first = json.loads(raw)
+    except json.JSONDecodeError:
         await ws.close(code=4000, reason="register 실패")
         return None
 
@@ -219,7 +270,13 @@ async def handle_registration(ws: WebSocket) -> Client | None:
         await ws.close(code=4003, reason=str(e))
         return None
 
-    client = Client(ws=ws, cid=cid, pubkey=pubkey)
+    try:
+        certificate = validate_certificate(first.get("certificate"), cid)
+    except ProtocolError as e:
+        await ws.close(code=4004, reason=str(e))
+        return None
+
+    client = Client(ws=ws, cid=cid, pubkey=pubkey, certificate=certificate)
     hub.add(client)
 
     # 본인에게: 등록 완료 + 현재 접속자 명단(공개키 포함)
@@ -230,11 +287,11 @@ async def handle_registration(ws: WebSocket) -> Client | None:
     })
     # 나머지에게: 새 피어 등장 (공개키 배포 -> ECDH 준비)
     await hub.broadcast(
-        {"type": "peer_online", "id": cid, "pubkey": pubkey},
+        {"type": "peer_online", "id": cid, "pubkey": pubkey, "certificate": certificate},
         exclude=cid,
     )
 
-    log.info("JOIN   id=%s  pubkey=%s  (online=%d)",
+    log.info("JOIN   id=%s  pubkey=%s  certificate=present  (online=%d)",
              cid, preview(pubkey, 24), len(hub.roster()))
     return client
 
@@ -253,7 +310,12 @@ async def dispatch(client: Client, msg: dict[str, Any]) -> None:
         peer = hub.get(target) if isinstance(target, str) else None
         if peer is None:
             raise ProtocolError(f"'{target}' 님은 접속 중이 아닙니다")
-        await hub.send(client.cid, {"type": "pubkey", "id": peer.cid, "pubkey": peer.pubkey})
+        await hub.send(client.cid, {
+            "type": "pubkey",
+            "id": peer.cid,
+            "pubkey": peer.pubkey,
+            "certificate": peer.certificate,
+        })
 
     elif mtype == "ping":
         await hub.send(client.cid, {"type": "pong", "t": int(time.time() * 1000)})
@@ -325,6 +387,20 @@ async def index():
     return JSONResponse({"service": "E2EE Chat Relay", "ws": "/ws"})
 
 
+def tls_options_from_env() -> dict[str, str]:
+    certfile = os.environ.get("E2EE_TLS_CERTFILE")
+    keyfile = os.environ.get("E2EE_TLS_KEYFILE")
+    if bool(certfile) != bool(keyfile):
+        raise RuntimeError("E2EE_TLS_CERTFILE과 E2EE_TLS_KEYFILE을 함께 설정해야 합니다")
+    if not certfile:
+        return {}
+    if not Path(certfile).is_file():
+        raise FileNotFoundError(f"TLS 인증서 파일을 찾을 수 없습니다: {certfile}")
+    if not Path(keyfile).is_file():
+        raise FileNotFoundError(f"TLS 개인키 파일을 찾을 수 없습니다: {keyfile}")
+    return {"ssl_certfile": certfile, "ssl_keyfile": keyfile}
+
+
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=8000, **tls_options_from_env())
