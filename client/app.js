@@ -10,7 +10,10 @@
   'use strict';
 
   const C = window.E2EECrypto;
+  const H = window.ChatHistory;
   const NICK_RE = /^[A-Za-z0-9_\-가-힣]{2,20}$/; // server.py NICK_RE와 같음
+  const HISTORY_PREFIX = 'e2ee-chat/history/v1/';
+  const HISTORY_ID_RE = /^\d{13}-[a-f0-9-]{36}$/;
 
   const TAMPER_LABELS = {
     ciphertext: '암호문 변조',
@@ -59,10 +62,28 @@
     sendForm: $('send-form'),
     messageInput: $('message-input'),
     sendButton: $('send-button'),
+    saveHistory: $('save-history-button'),
+    loginHistory: $('login-history-button'),
+    chatHistory: $('chat-history-button'),
+    historyDialog: $('history-dialog'),
+    historyTitle: $('history-title'),
+    historyClose: $('history-close'),
+    historyForm: $('history-form'),
+    historySaveHelp: $('history-save-help'),
+    historyChoose: $('history-choose'),
+    historyRecord: $('history-record'),
+    historyPassword: $('history-password'),
+    historyConfirmField: $('history-confirm-field'),
+    historyConfirm: $('history-confirm'),
+    historySubmit: $('history-submit'),
+    historyDelete: $('history-delete'),
+    historyStatus: $('history-status'),
+    historyPreview: $('history-preview'),
   };
 
   /** 접속 중일 때만 값이 있다. 나가거나 끊기면 키와 함께 통째로 버린다. */
   let state = null;
+  let historyView = null;
 
   function newState() {
     return { relay: null, me: null, peers: new Map(), activeId: null, connected: false, sequences: new Map() };
@@ -423,6 +444,147 @@
     showLogin(s.me.id);
   }
 
+  // ------------------------------------------------------------------------
+  // 브라우저 대화 기록
+  // ------------------------------------------------------------------------
+
+  function canArchive(entry) {
+    return H.isMessage(entry) && (entry.kind === 'in' || (entry.status === 'delivered' && !entry.tamper));
+  }
+
+  function showHistory(snapshot = null) {
+    historyView = { snapshot, busy: false };
+    const saving = !!snapshot;
+    el.historyTitle.textContent = saving ? '대화 기록 저장' : '저장된 대화';
+    el.historySubmit.textContent = saving ? '암호화해 저장' : '열기';
+    el.historySaveHelp.hidden = !saving;
+    el.historyChoose.hidden = saving;
+    el.historyConfirmField.hidden = !saving;
+    el.historyDelete.hidden = saving;
+    clearHistoryPreview();
+    el.historyStatus.textContent = '';
+    el.historyForm.reset();
+    if (saving) el.historyRecord.replaceChildren();
+    else listHistory();
+    updateHistoryControls();
+    el.historyDialog.showModal();
+  }
+
+  function saveConversation() {
+    const peer = activePeer();
+    if (!peer) return;
+    const entries = peer.entries.filter(canArchive).slice(-H.MAX_MESSAGES)
+      .map(({ kind, time, text }) => ({ kind, time, text }));
+    if (entries.length) showHistory({ me: state.me.id, peer: peer.id, entries });
+  }
+
+  function listHistory() {
+    const selected = el.historyRecord.value;
+    el.historyStatus.textContent = '';
+    el.historyRecord.replaceChildren();
+    try {
+      const ids = Object.keys(localStorage)
+        .filter((key) => key.startsWith(HISTORY_PREFIX))
+        .map((key) => key.slice(HISTORY_PREFIX.length))
+        .filter((id) => HISTORY_ID_RE.test(id))
+        .sort().reverse();
+      el.historyRecord.replaceChildren(...ids.map((id) => {
+        const option = textEl('option', '', new Date(Number(id.slice(0, 13))).toLocaleString());
+        option.value = id;
+        return option;
+      }));
+      if (ids.includes(selected)) el.historyRecord.value = selected;
+      if (!ids.length) el.historyStatus.textContent = '저장된 대화가 없습니다.';
+    } catch {
+      el.historyStatus.textContent = '이 브라우저의 로컬 저장소를 열 수 없습니다.';
+    }
+  }
+
+  function updateHistoryControls() {
+    const busy = historyView.busy;
+    const available = !!(historyView.snapshot || el.historyRecord.value);
+    el.historyForm.hidden = !available;
+    el.historySubmit.disabled = busy || !available;
+    el.historyDelete.disabled = busy || !el.historyRecord.value;
+    el.historyPassword.disabled = busy || !available;
+    el.historyConfirm.disabled = busy;
+    el.historyRecord.disabled = busy || !el.historyRecord.value;
+  }
+
+  function clearHistoryPreview() {
+    el.historyPreview.textContent = '';
+    el.historyPreview.hidden = true;
+  }
+
+  async function submitHistory(ev) {
+    ev.preventDefault();
+    const view = historyView;
+    if (!view || el.historySubmit.disabled) return;
+    const password = el.historyPassword.value;
+    const id = el.historyRecord.value;
+    if (view.snapshot && (password.trim().length < 15 || password !== el.historyConfirm.value)) {
+      el.historyStatus.textContent = '15자 이상인 기록 암호를 두 칸에 동일하게 입력하세요.';
+      return;
+    }
+    const current = () => el.historyDialog.open && historyView === view;
+    view.busy = true;
+    updateHistoryControls();
+    clearHistoryPreview();
+    el.historyPassword.value = '';
+    el.historyConfirm.value = '';
+    el.historyStatus.textContent = '처리 중…';
+    try {
+      if (view.snapshot) {
+        const archiveId = `${Date.now()}-${crypto.randomUUID()}`;
+        const sealed = await H.seal(archiveId, view.snapshot, password);
+        if (!current()) return;
+        localStorage.setItem(HISTORY_PREFIX + archiveId, sealed);
+        view.snapshot = null;
+        el.historySubmit.textContent = '저장 완료';
+        el.historyStatus.textContent = '대화를 암호화해 저장했습니다.';
+      } else {
+        if (!HISTORY_ID_RE.test(id)) return;
+        const key = HISTORY_PREFIX + id;
+        const stored = localStorage.getItem(key);
+        const record = await H.open(id, stored, password);
+        if (!current()) return;
+        if (localStorage.getItem(key) !== stored) throw new Error('기록이 변경되었습니다');
+        const lines = record.entries.map(({ kind, time, text }) =>
+          `${new Date(time).toLocaleString()} · ${kind === 'out' ? record.me : record.peer}\n${text}`);
+        el.historyPreview.textContent = [`${record.me} ↔ ${record.peer}`, ...lines].join('\n\n');
+        el.historyPreview.hidden = false;
+        el.historyStatus.textContent = '';
+      }
+    } catch {
+      if (current()) {
+        el.historyStatus.textContent = view.snapshot
+          ? '대화를 저장할 수 없습니다. 브라우저의 저장 권한이나 남은 용량을 확인하세요.'
+          : '기록을 열 수 없습니다. 암호와 저장 상태를 확인하세요.';
+      }
+    } finally {
+      if (current()) {
+        view.busy = false;
+        updateHistoryControls();
+      }
+    }
+  }
+
+  function deleteHistory() {
+    const id = el.historyRecord.value;
+    if (el.historyDelete.disabled || !HISTORY_ID_RE.test(id)) return;
+    if (!window.confirm('선택한 대화 기록을 이 브라우저에서 삭제할까요?')) return;
+    clearHistoryPreview();
+    el.historyForm.reset();
+    try {
+      localStorage.removeItem(HISTORY_PREFIX + id);
+      listHistory();
+      el.historyStatus.textContent = '이 브라우저에서 기록을 삭제했습니다.';
+    } catch {
+      el.historyStatus.textContent = '이 브라우저에서 기록을 삭제할 수 없습니다.';
+    }
+    updateHistoryControls();
+  }
+
   function showLogin(nickname) {
     el.chatView.hidden = true;
     el.loginView.hidden = false;
@@ -571,6 +733,7 @@
     el.messageInput.disabled = !canSend;
     el.sendButton.disabled = !canSend;
     el.replayButton.disabled = !(canSend && peer.lastSent);
+    el.saveHistory.disabled = !peer?.entries.some(canArchive);
     el.messageInput.placeholder = canSend
       ? '메시지 입력 (Enter 전송, Shift+Enter 줄바꿈)'
       : peer?.online && peer.session
@@ -621,6 +784,7 @@
     if (state && peer.id === state.activeId) {
       el.messages.append(renderEntry(entry));
       scrollToBottom();
+      updateComposer();
     } else if (state && (entry.kind === 'in' || entry.level === 'error')) {
       peer.unread += 1;
       renderPeers();
@@ -648,6 +812,7 @@
         '이 주소에서는 브라우저 암호화 기능(Web Crypto)을 쓸 수 없습니다. '
         + 'client/index.html 파일을 직접 열거나 localhost 또는 HTTPS 주소로 열어 주세요.';
       el.loginButton.disabled = true;
+      el.loginHistory.disabled = true;
       return;
     }
 
@@ -666,6 +831,30 @@
       }
     });
     el.safetyForm.addEventListener('submit', verifySafetyNumber);
+    el.saveHistory.addEventListener('click', saveConversation);
+    el.loginHistory.addEventListener('click', () => showHistory());
+    el.chatHistory.addEventListener('click', () => showHistory());
+    el.historyClose.addEventListener('click', () => el.historyDialog.close());
+    el.historyDialog.addEventListener('close', () => {
+      historyView = null;
+      el.historyForm.reset();
+      clearHistoryPreview();
+    });
+    el.historyRecord.addEventListener('change', () => {
+      clearHistoryPreview();
+      el.historyPassword.value = '';
+      el.historyStatus.textContent = '';
+    });
+    el.historyForm.addEventListener('submit', submitHistory);
+    el.historyDelete.addEventListener('click', deleteHistory);
+    window.addEventListener('storage', ({ key }) => {
+      if (!el.historyDialog.open || !historyView || !el.historySaveHelp.hidden) return;
+      if (key === null || key.startsWith(HISTORY_PREFIX)) {
+        clearHistoryPreview();
+        listHistory();
+        updateHistoryControls();
+      }
+    });
     el.nickname.focus();
   }
 
