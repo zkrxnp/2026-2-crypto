@@ -51,15 +51,15 @@ relay payload에 `ciphertext`, `iv`, `seq` 외의 필드가 있으면 거부한�
 |---|---|---|---|
 | 사용자 식별 | 서버가 발급한 임시 ID + 닉네임 | 닉네임이 곧 ID | 서버가 닉네임을 ID로 쓴다 |
 | 키 쌍 수명 | 대화(세션)마다 | 접속마다 | 서버가 접속할 때 공개키 1개만 받는다 |
-| 공개키 교환 | `key_offer` / `key_accept` | `register`로 등록, 서버가 `registered` / `peer_online`으로 배포 | 서버 구조 |
+| 공개키 교환 | `key_offer` / `key_accept` | `register`로 공개키와 인증서를 등록, 서버가 `registered` / `peer_online`으로 배포 | 서버 구조 |
 | HKDF salt | 세션별 랜덤, 상대에게 전달 | 두 공개키의 SHA-256 | 랜덤 salt를 보낼 통로가 없다 (5.3 참고) |
 | HKDF info | conversation_id, 정렬한 ID, 공개키 해시, 방향 | 정렬한 ID, 방향 (공개키는 salt에 들어감) | conversation_id가 없다 |
 | 봉투 | nonce, ciphertext, tag 분리 + conversation_id, message_id | `{ciphertext(태그 포함), iv, seq}` | 서버가 그 외 필드를 거부 |
 | AAD | conversation_id, message_id, sender_id, recipient_id, 버전 | 버전, 보낸 ID, 받는 ID, seq | 받는 쪽이 알 수 있는 값만 쓸 수 있다 |
 | 중복/재전송 감지 | message_id 중복 검사 | seq 증가 검사 | message_id를 보낼 수 없다 |
-| 오류 형식 | `error {code, message}` | `error {reason}`, 등록 실패는 close 코드 4000~4003 | 서버 구조 |
+| 오류 형식 | `error {code, message}` | `error {reason}`, 등록 실패는 close 코드 4000~4005 | 서버 구조 |
 | 상대 승인 | 미정 | 승인 절차 없음, 접속자 누구에게나 보낼 수 있음 | 서버에 승인 메시지가 없다 |
-| 공개키 인증 | 미구현(후속 과제) | **안전 번호 표시 추가** | 서버를 안 바꾸고 할 수 있는 MITM 대응 |
+| 공개키 인증 | 후속 과제 | 인증서 SAN의 사용자 ID를 등록 ID와 연결하고 키 교환 서명을 검증하는 작업 진행 | 서버는 인증서 형식·ID 연결을 확인하고 중계 |
 
 ### 요구사항 충족 여부
 
@@ -220,7 +220,7 @@ digest 앞 30바이트를 5바이트씩 6묶음 → 각 묶음을 정수로 읽�
 
 | type | 필드 | 언제 |
 |---|---|---|
-| `register` | `id`(닉네임), `pubkey`(base64) | 연결 직후 첫 프레임 |
+| `register` | `id`(닉네임), `pubkey`(base64), `certificate`(단일 PEM) | 연결 직후 첫 프레임. SAN URI는 `urn:e2ee-chat:user:<percent-encoded-id>` 형식 |
 | `relay` | `to`, `payload: {ciphertext, iv, seq}` | 메시지 보낼 때 |
 | `list` | | (모듈에 있으나 화면에서는 쓰지 않음) |
 
@@ -228,15 +228,28 @@ digest 앞 30바이트를 5바이트씩 6묶음 → 각 묶음을 정수로 읽�
 
 | type | 필드 | 처리 |
 |---|---|---|
-| `registered` | `id`, `users: [{id, pubkey}]` | 접속 성공, 기존 접속자 목록 |
-| `peer_online` | `id`, `pubkey` | 새 접속자. 이미 있던 ID면 재접속으로 보고 세션 초기화 |
+| `registered` | `id`, `users: [{id, pubkey, certificate}]` | 접속 성공, 기존 접속자 목록 |
+| `peer_online` | `id`, `pubkey`, `certificate` | 새 접속자. 이미 있던 ID면 재접속으로 보고 세션 초기화 |
 | `peer_offline` | `id` | 그 상대와의 세션 키 폐기 |
 | `message` | `from`, `payload`, `ts` | 복호화 시도 (5.6) |
 | `ack` | `to`, `seq`, `delivered` | 내 relay에 대한 응답 |
 | `error` | `reason` | 내 요청에 대한 오류 응답 |
 
 등록 실패 시 서버는 오류 프레임 대신 close 코드로 연결을 끊는다:
-`4000` 첫 메시지 형식 오류, `4001` 닉네임 형식, `4002` 닉네임 중복, `4003` 공개키 형식.
+`4000` 첫 메시지 형식 오류, `4001` 닉네임 형식, `4002` 닉네임 중복, `4003` 공개키 형식,
+`4004` 인증서 형식 또는 ID 불일치, `4005` 등록 프레임 크기 초과.
+
+서버는 인증서가 단일 PEM인지, 크기 제한 이내인지, SAN URI ID가 등록 ID와 같은지만 검사한다.
+인증서 체인과 서명 신뢰는 서버가 판정하지 않으므로 클라이언트가 신뢰한 CA 기준으로 검증해야 한다.
+`E2EE_TLS_CERTFILE`과 `E2EE_TLS_KEYFILE`을 함께 설정하면 Uvicorn HTTPS/WSS에 사용된다.
+둘 다 생략하면 로컬 개발용 평문 HTTP/WS로 실행되므로, 외부 시연에는 브라우저가 신뢰하는 인증서를 설정한다.
+PowerShell 예시:
+
+```powershell
+$env:E2EE_TLS_CERTFILE = "C:\certs\server.pem"
+$env:E2EE_TLS_KEYFILE = "C:\certs\server.key"
+python server.py
+```
 
 ### 응답 짝짓기
 
@@ -363,11 +376,9 @@ pytest tests/test_client_e2e.py                # 실제 서버 + 브라우저 2�
 
 ---
 
-## 12. 서버 담당에게 전달할 사항
-
-서버는 고치지 않았다. 클라이언트가 의존하는 동작과, 참고할 점만 적는다.
+## 12. 서버 구현 메모
 
 - **응답 순서:** 클라이언트는 "요청 하나에 응답 하나, 보낸 순서대로"에 의존한다 (6장). `relay` 실패 시 `error`에 `seq`를 같이 넣어 주면 더 견고해진다.
 - **`/` 경로:** `test_client.html`을 찾지만 이 클라이언트는 파일로 열어 쓰므로 필요 없다.
-- **프레임 크기:** `len(raw) > MAX_FRAME_BYTES`는 바이트가 아니라 글자 수를 센다. 한글이 많으면 실제 바이트가 최대 3배까지 커진다.
+- **프레임 크기:** 등록과 일반 프레임 모두 UTF-8 바이트 길이로 제한한다.
 - **로그:** IV 전체와 암호문 앞 32자를 남긴다. FR-11(전체 암호문을 남기지 않음)은 충족하며, 시연용으로 "로그에는 암호문만 있다"를 보여 주기 좋다.
