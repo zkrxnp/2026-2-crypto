@@ -22,6 +22,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from test_server import make_certificate
 
 playwright_api = pytest.importorskip("playwright.sync_api")
 expect = playwright_api.expect
@@ -45,6 +46,7 @@ def server(tmp_path_factory):
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "server:app", "--host", "127.0.0.1", "--port", str(port)],
         cwd=ROOT, stdout=log_file, stderr=subprocess.STDOUT,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     deadline = time.time() + 15
     while True:
@@ -75,7 +77,7 @@ def browser():
 class Client:
     """브라우저 창 하나 = 사용자 한 명. 오간 WebSocket 프레임과 페이지 오류를 모은다."""
 
-    def __init__(self, browser, server, nickname, expect_ok=True):
+    def __init__(self, browser, server, nickname, expect_ok=True, certificate_id=None):
         self.context = browser.new_context()
         self.page = self.context.new_page()
         self.frames: list[str] = []
@@ -87,17 +89,31 @@ class Client:
         self.page.goto(CLIENT_URL)
         self.page.fill("#nickname", nickname)
         self.page.fill("#server-url", server["ws"])
+        self.certificate = make_certificate(certificate_id or nickname)
+        self.page.set_input_files("#certificate", {
+            "name": "user.pem", "mimeType": "application/x-pem-file",
+            "buffer": self.certificate.encode("ascii"),
+        })
         self.page.click("#login-button")
         if expect_ok:
             expect(self.page.locator("#chat-view")).to_be_visible()
 
     def _watch(self, ws):
+        self.ws = ws
         ws.on("framesent", lambda payload: self.frames.append(str(payload)))
         ws.on("framereceived", lambda payload: self.frames.append(str(payload)))
 
     def open_chat(self, peer):
         self.page.click(f'.peer[data-peer="{peer}"]')
-        expect(self.page.locator("#conv-state")).to_have_text("종단간 암호화")
+        expect(self.page.locator("#safety-number")).to_be_visible()
+
+    def confirm_safety_number(self, number):
+        self.page.fill("#peer-safety-number", number)
+        self.page.click("#verify-safety-button")
+
+    def verify_peer(self, peer):
+        self.confirm_safety_number(peer.page.locator("#safety-number").inner_text())
+        expect(self.page.locator("#conv-state")).to_have_text("종단간 암호화 · 안전 번호 확인됨")
 
     def open_tools(self):
         self.page.locator("#tools").evaluate("d => { d.open = true; }")
@@ -127,12 +143,11 @@ def test_chat_roundtrip_without_plaintext_on_wire_or_in_log(server, browser):
     bob = Client(browser, server, "bob")
 
     alice.open_chat("bob")
-    alice.send(secret1)
-    expect(alice.page.locator(".entry.out .meta").last).to_contain_text("전달됨")
-
-    # bob은 아직 대화를 열지 않았으므로 안 읽은 표시가 뜨고, 받는 순간 키를 파생해 복호화한다
-    expect(bob.page.locator('.peer[data-peer="alice"] .unread')).to_have_text("1")
     bob.open_chat("alice")
+    alice.verify_peer(bob)
+    bob.verify_peer(alice)
+    alice.send(secret1)
+    expect(alice.page.locator(".entry.out .meta").last).to_contain_text("서버 중계 완료")
     expect(bob.received()).to_have_text([secret1])
 
     bob.send(secret2)
@@ -146,6 +161,9 @@ def test_chat_roundtrip_without_plaintext_on_wire_or_in_log(server, browser):
     assert '"relay"' in wire and '"ciphertext"' in wire
     assert "alice" in wire
     assert secret1 not in wire and secret2 not in wire
+    register = next(frame for frame in map(json.loads, alice.frames) if frame["type"] == "register")
+    assert register["certificate"] == alice.certificate
+    assert set(register) == {"type", "id", "pubkey", "certificate"}
 
     # 단순 base64 인코딩 같은 가짜 암호화도 걸러내도록 암호문 필드를 풀어서도 확인한다
     ciphertexts = [
@@ -167,12 +185,45 @@ def test_chat_roundtrip_without_plaintext_on_wire_or_in_log(server, browser):
     bob.close()
 
 
+def test_safety_number_gates_outgoing_and_incoming_messages(server, browser):
+    alice = Client(browser, server, "verify_a")
+    bob = Client(browser, server, "verify_b")
+    alice.open_chat("verify_b")
+    bob.open_chat("verify_a")
+
+    number = bob.page.locator("#safety-number").inner_text()
+    wrong_number = ("1" if number[0] == "0" else "0") + number[1:]
+    alice.confirm_safety_number(wrong_number)
+    expect(alice.page.locator("#safety-error")).to_contain_text("일치하지 않습니다")
+    expect(alice.page.locator("#message-input")).to_be_disabled()
+    expect(alice.page.locator("#send-button")).to_be_disabled()
+    alice.page.locator("#message-input").evaluate("input => { input.value = 'blocked'; }")
+    alice.page.locator("#send-form").dispatch_event("submit")
+    expect(alice.page.locator(".entry.out")).to_have_count(0)
+    assert all(json.loads(frame).get("type") != "relay" for frame in alice.frames)
+
+    bob.verify_peer(alice)
+    with alice.ws.expect_event("framereceived", lambda frame: json.loads(frame).get("type") == "message"):
+        bob.send("확인 전 메시지")
+    expect(alice.received()).to_have_count(0)
+
+    alice.confirm_safety_number(number.replace(" ", ""))
+    expect(alice.page.locator("#message-input")).to_be_enabled()
+    bob.send("확인 후 메시지")
+    expect(alice.received()).to_have_text(["확인 후 메시지"])
+
+    alice.close()
+    bob.close()
+
+
 @pytest.mark.parametrize("mode", ["ciphertext", "tag", "iv", "seq"])
 def test_tampered_message_is_discarded(server, browser, mode):
     a = Client(browser, server, f"ta_{mode}")
     b = Client(browser, server, f"tb_{mode}")
     a.open_chat(f"tb_{mode}")
     b.open_chat(f"ta_{mode}")
+    a.verify_peer(b)
+    b.verify_peer(a)
 
     a.send("변조될 메시지", tamper=mode)
     expect(b.page.locator(".entry.system.error")).to_contain_text("폐기했습니다")
@@ -192,6 +243,8 @@ def test_replayed_message_is_discarded(server, browser):
     b = Client(browser, server, "replay_b")
     a.open_chat("replay_b")
     b.open_chat("replay_a")
+    a.verify_peer(b)
+    b.verify_peer(a)
 
     a.send("한 번만 보여야 함")
     expect(b.received()).to_have_text(["한 번만 보여야 함"])
@@ -207,8 +260,11 @@ def test_peer_leaves_and_rejoins_with_new_keys(server, browser):
     a = Client(browser, server, "stay")
     b = Client(browser, server, "leaver")
     a.open_chat("leaver")
+    b.open_chat("stay")
+    a.verify_peer(b)
+    b.verify_peer(a)
     a.send("첫 세션")
-    expect(b.page.locator('.peer[data-peer="stay"] .unread')).to_have_text("1")
+    expect(b.received()).to_have_text(["첫 세션"])
     old_safety = a.page.locator("#safety-number").inner_text()
 
     b.close()
@@ -218,11 +274,14 @@ def test_peer_leaves_and_rejoins_with_new_keys(server, browser):
 
     b2 = Client(browser, server, "leaver")
     expect(a.page.locator(".entry.system.warn").last).to_contain_text("새 키로 대화")
-    expect(a.page.locator("#conv-state")).to_have_text("종단간 암호화")
+    expect(a.page.locator("#conv-state")).to_have_text("안전 번호 확인 필요")
+    expect(a.page.locator("#message-input")).to_be_disabled()
     assert a.page.locator("#safety-number").inner_text() != old_safety
 
-    a.send("두 번째 세션")
     b2.open_chat("stay")
+    a.verify_peer(b2)
+    b2.verify_peer(a)
+    a.send("두 번째 세션")
     expect(b2.received()).to_have_text(["두 번째 세션"])
     expect(b2.page.locator("#safety-number")).to_have_text(a.page.locator("#safety-number").inner_text())
     a.close()
@@ -241,11 +300,37 @@ def test_login_errors(server, browser):
     second.close()
 
 
+def test_certificate_must_match_registration_id(server, browser):
+    client = Client(browser, server, "cert_user", expect_ok=False, certificate_id="another_user")
+    expect(client.page.locator("#login-error")).to_contain_text("SAN 사용자 ID")
+    expect(client.page.locator("#chat-view")).to_be_hidden()
+    client.close()
+
+
+def test_private_key_file_is_rejected_locally(server, browser):
+    page = browser.new_page()
+    sockets = []
+    page.on("websocket", lambda ws: sockets.append(ws))
+    page.goto(CLIENT_URL)
+    page.fill("#nickname", "cert_user")
+    page.fill("#server-url", server["ws"])
+    page.set_input_files("#certificate", {
+        "name": "wrong.pem", "mimeType": "application/x-pem-file",
+        "buffer": b"-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n",
+    })
+    page.click("#login-button")
+    expect(page.locator("#login-error")).to_contain_text("공개 인증서")
+    assert sockets == []
+    page.close()
+
+
 def test_message_text_is_not_interpreted_as_html(server, browser):
     a = Client(browser, server, "xss_a")
     b = Client(browser, server, "xss_b")
     a.open_chat("xss_b")
     b.open_chat("xss_a")
+    a.verify_peer(b)
+    b.verify_peer(a)
 
     payload = '<img src=x onerror="document.title=\'pwned\'"><b>bold</b>'
     a.send(payload)
