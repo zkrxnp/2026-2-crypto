@@ -217,8 +217,8 @@
   // 메시지 암호화 / 복호화
   // ------------------------------------------------------------------------
 
-  function buildAad(fromId, toId, seq) {
-    return utf8.encode(`${PROTOCOL}|msg|${fromId}|${toId}|${seq}`);
+  function buildAad(fromId, toId, seq, purpose) {
+    return utf8.encode(`${PROTOCOL}|${purpose}|${fromId}|${toId}|${seq}`);
   }
 
   function checkSeq(seq) {
@@ -231,7 +231,7 @@
    * 평문 {text, sent_at}을 JSON으로 만들어 암호화한다.
    * 반환값은 서버 relay payload에 그대로 들어가는 {ciphertext, iv, seq}.
    */
-  async function encryptMessage(session, seq, text, sentAt) {
+  async function encryptMessage(session, seq, text, sentAt, purpose = 'msg') {
     requireSubtle();
     checkSeq(seq);
     if (typeof text !== 'string' || text.length === 0 || text.length > MAX_TEXT_LENGTH) {
@@ -240,7 +240,7 @@
     const iv = root.crypto.getRandomValues(new Uint8Array(IV_BYTES));
     const plaintext = utf8.encode(JSON.stringify({ text, sent_at: sentAt }));
     const ciphertext = await subtle.encrypt(
-      { name: 'AES-GCM', iv, additionalData: buildAad(session.myId, session.peerId, seq), tagLength: TAG_BYTES * 8 },
+      { name: 'AES-GCM', iv, additionalData: buildAad(session.myId, session.peerId, seq, purpose), tagLength: TAG_BYTES * 8 },
       session.sendKey,
       plaintext,
     );
@@ -248,7 +248,7 @@
   }
 
   /** 인증에 성공한 경우에만 {text, sent_at}을 돌려준다. 실패하면 CryptoError. */
-  async function decryptMessage(session, payload) {
+  async function decryptMessage(session, payload, purpose = 'msg') {
     requireSubtle();
     if (!payload || typeof payload !== 'object') {
       throw new CryptoError('BAD_PAYLOAD', 'payload가 객체가 아닙니다');
@@ -262,7 +262,7 @@
     let plaintext;
     try {
       plaintext = await subtle.decrypt(
-        { name: 'AES-GCM', iv, additionalData: buildAad(session.peerId, session.myId, payload.seq), tagLength: TAG_BYTES * 8 },
+        { name: 'AES-GCM', iv, additionalData: buildAad(session.peerId, session.myId, payload.seq, purpose), tagLength: TAG_BYTES * 8 },
         session.recvKey,
         ciphertext,
       );
