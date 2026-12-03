@@ -324,6 +324,54 @@ def test_private_key_file_is_rejected_locally(server, browser):
     page.close()
 
 
+def test_history_is_opt_in_encrypted_and_can_be_deleted(server, browser):
+    a = Client(browser, server, "archive_a")
+    b = Client(browser, server, "archive_b")
+    a.open_chat("archive_b")
+    b.open_chat("archive_a")
+    a.verify_peer(b)
+    b.verify_peer(a)
+    message = "저장 내용 <b>HTML 아님</b> E2EE-history-7fc3"
+    password = "archive-only passphrase 42"
+    b.send(message)
+    expect(a.received()).to_have_text([message])
+    assert a.page.evaluate("localStorage.length") == 0
+
+    a.page.click("#save-history-button")
+    a.page.fill("#history-password", password)
+    a.page.fill("#history-confirm", password)
+    a.page.click("#history-submit")
+    expect(a.page.locator("#history-status")).to_contain_text("암호화해 저장했습니다")
+    stored = a.page.evaluate("Object.entries(localStorage)")
+    assert len(stored) == 1
+    data = json.dumps(stored, ensure_ascii=False)
+    assert all(value not in data for value in (message, "archive_a", "archive_b", password))
+    assert all(password not in frame for frame in a.frames)
+
+    a.page.reload()
+    a.page.click("#login-history-button")
+    expect(a.page.locator("#history-record option")).to_have_count(1)
+    a.page.fill("#history-password", "incorrect passphrase 84")
+    a.page.click("#history-submit")
+    expect(a.page.locator("#history-status")).to_contain_text("열 수 없습니다")
+    expect(a.page.locator("#history-preview")).to_be_empty()
+
+    a.page.fill("#history-password", password)
+    a.page.click("#history-submit")
+    expect(a.page.locator("#history-preview")).to_contain_text(message)
+    assert a.page.locator("#history-preview b").count() == 0
+
+    a.page.once("dialog", lambda dialog: dialog.accept())
+    a.page.click("#history-delete")
+    expect(a.page.locator("#history-preview")).to_be_empty()
+    a.page.reload()
+    a.page.click("#login-history-button")
+    expect(a.page.locator("#history-record option")).to_have_count(0)
+    assert a.page.evaluate("localStorage.length") == 0
+    a.close()
+    b.close()
+
+
 def test_message_text_is_not_interpreted_as_html(server, browser):
     a = Client(browser, server, "xss_a")
     b = Client(browser, server, "xss_b")
