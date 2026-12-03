@@ -25,6 +25,18 @@
       <input id="certificate" type="file" accept=".pem,.crt" aria-describedby="certificate-help" required>
       <small id="certificate-help" class="muted">등록할 닉네임의 공개 인증서 파일을 선택하세요.</small>
 
+      <label for="auth-mode">상대 확인 방식</label>
+      <select id="auth-mode">
+        <option value="manual">안전 번호 직접 비교</option>
+        <option value="certificate">신뢰 목록과 인증서 서명</option>
+      </select>
+      <div id="identity-files" hidden>
+        <label for="signing-key">서명 개인키 (.pem)</label>
+        <input id="signing-key" type="file" accept=".pem,.key">
+        <label for="trust-list">별도 전달받은 신뢰 목록 (.json)</label>
+        <input id="trust-list" type="file" accept=".json">
+      </div>
+
       <button id="login-button" type="submit">접속</button>
       <p id="login-error" class="error" role="alert"></p>
       <button id="login-history-button" type="button" class="secondary">저장된 대화 열기</button>
@@ -125,6 +137,7 @@
   </dialog>
 
   <script src="crypto.js"></script>
+  <script src="peer-auth.js"></script>
   <script src="history.js"></script>
   <script src="relay.js"></script>
   <script src="app.js"></script>

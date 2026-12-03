@@ -22,7 +22,10 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from test_server import make_certificate
+from tools.build_trust_list import trust_record
 
 playwright_api = pytest.importorskip("playwright.sync_api")
 expect = playwright_api.expect
@@ -77,7 +80,7 @@ def browser():
 class Client:
     """브라우저 창 하나 = 사용자 한 명. 오간 WebSocket 프레임과 페이지 오류를 모은다."""
 
-    def __init__(self, browser, server, nickname, expect_ok=True, certificate_id=None):
+    def __init__(self, browser, server, nickname, expect_ok=True, certificate_id=None, identity=None):
         self.context = browser.new_context()
         self.page = self.context.new_page()
         self.frames: list[str] = []
@@ -89,11 +92,21 @@ class Client:
         self.page.goto(CLIENT_URL)
         self.page.fill("#nickname", nickname)
         self.page.fill("#server-url", server["ws"])
-        self.certificate = make_certificate(certificate_id or nickname)
+        self.certificate = identity[0] if identity else make_certificate(certificate_id or nickname)
         self.page.set_input_files("#certificate", {
             "name": "user.pem", "mimeType": "application/x-pem-file",
             "buffer": self.certificate.encode("ascii"),
         })
+        if identity:
+            _, private_key, records = identity
+            self.page.select_option("#auth-mode", "certificate")
+            self.page.set_input_files("#signing-key", {
+                "name": "key.pem", "mimeType": "application/x-pem-file", "buffer": private_key,
+            })
+            self.page.set_input_files("#trust-list", {
+                "name": "trust.json", "mimeType": "application/json",
+                "buffer": json.dumps({"version": 1, "certificates": records}).encode("utf-8"),
+            })
         self.page.click("#login-button")
         if expect_ok:
             expect(self.page.locator("#chat-view")).to_be_visible()
@@ -322,6 +335,58 @@ def test_private_key_file_is_rejected_locally(server, browser):
     expect(page.locator("#login-error")).to_contain_text("공개 인증서")
     assert sockets == []
     page.close()
+
+
+def make_signing_identity(nickname):
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = make_certificate(nickname, key)
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption())
+    return cert, pem, trust_record(nickname, cert)
+
+
+def test_certificate_mode_checks_both_signatures_before_chat(server, browser):
+    cert_a, key_a, record_a = make_signing_identity("signed_a")
+    cert_b, key_b, record_b = make_signing_identity("signed_b")
+    records = [record_a, record_b]
+    a = Client(browser, server, "signed_a", identity=(cert_a, key_a, records))
+    b = Client(browser, server, "signed_b", identity=(cert_b, key_b, records))
+    a.page.click('.peer[data-peer="signed_b"]')
+    confirmed = "종단간 암호화 · 인증서 확인됨"
+    expect(a.page.locator("#conv-state")).to_have_text(confirmed)
+    b.page.click('.peer[data-peer="signed_a"]')
+    expect(b.page.locator("#conv-state")).to_have_text(confirmed)
+    expect(a.page.locator("#safety-form")).to_be_hidden()
+    expect(b.received()).to_have_count(0)
+    a.send("인증서 확인 후 채팅")
+    expect(b.received()).to_have_text(["인증서 확인 후 채팅"])
+    relays = [frame["payload"]["seq"] for frame in map(json.loads, a.frames) if frame["type"] == "relay"]
+    assert relays == [0, 1, 2]
+    assert all("PRIVATE KEY" not in frame for frame in a.frames + b.frames)
+    assert a.errors == [] and b.errors == []
+    b.close()
+    expect(a.page.locator("#conv-state")).to_have_text("오프라인")
+    expect(a.page.locator("#send-button")).to_be_disabled()
+    b = Client(browser, server, "signed_b", identity=(cert_b, key_b, records))
+    expect(a.page.locator("#conv-state")).to_have_text(confirmed)
+    b.page.click('.peer[data-peer="signed_a"]')
+    expect(b.page.locator("#conv-state")).to_have_text(confirmed)
+    b.send("재접속 뒤 재인증")
+    expect(a.received()).to_have_text(["재접속 뒤 재인증"])
+    a.close()
+    b.close()
+
+
+def test_certificate_mode_never_falls_back_for_untrusted_peer(server, browser):
+    cert_a, key_a, record_a = make_signing_identity("unknown_a")
+    a = Client(browser, server, "unknown_a", identity=(cert_a, key_a, [record_a]))
+    b = Client(browser, server, "unknown_b")
+    a.page.click('.peer[data-peer="unknown_b"]')
+    expect(a.page.locator("#conv-state")).to_contain_text("신뢰 목록에 없습니다")
+    expect(a.page.locator("#send-button")).to_be_disabled()
+    expect(a.page.locator("#safety-form")).to_be_hidden()
+    a.close()
+    b.close()
 
 
 def test_history_is_opt_in_encrypted_and_can_be_deleted(server, browser):

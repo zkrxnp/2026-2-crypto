@@ -138,7 +138,7 @@
       switch (msg.type) {
         case 'peer_online':
           if (typeof msg.id === 'string' && typeof msg.pubkey === 'string') {
-            this.emit('peer_online', { id: msg.id, pubkey: msg.pubkey });
+            this.emit('peer_online', { id: msg.id, pubkey: msg.pubkey, certificate: msg.certificate });
           }
           break;
         case 'peer_offline':

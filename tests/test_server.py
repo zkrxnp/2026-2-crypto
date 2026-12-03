@@ -15,8 +15,9 @@ from cryptography.x509.oid import NameOID
 import server
 
 
-def make_certificate(cid: str) -> str:
-    key = ec.generate_private_key(ec.SECP256R1())
+def make_certificate(cid: str, key=None) -> str:
+    if key is None:
+        key = ec.generate_private_key(ec.SECP256R1())
     now = datetime.now(timezone.utc)
     certificate = (
         x509.CertificateBuilder()
