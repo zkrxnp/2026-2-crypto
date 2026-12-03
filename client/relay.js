@@ -22,6 +22,8 @@
     4001: '닉네임 형식이 올바르지 않습니다',
     4002: '이미 사용 중인 닉네임입니다',
     4003: '공개키 형식이 올바르지 않습니다',
+    4004: '인증서 형식이 올바르지 않거나 닉네임과 일치하지 않습니다',
+    4005: '등록 메시지가 너무 큽니다',
   };
 
   class RelayError extends Error {
@@ -77,9 +79,9 @@
     /**
      * 접속 후 첫 프레임으로 register를 보낸다.
      * 성공하면 registered.users(다른 접속자와 공개키)로 resolve 된다.
-     * 서버가 등록을 거부하면 close 코드 4000~4003으로 끊으므로 그 사유로 reject 된다.
+     * 서버가 등록을 거부하면 close 코드 4000~4005로 끊으므로 그 사유로 reject 된다.
      */
-    connect(url, id, pubkeyB64) {
+    connect(url, id, pubkeyB64, certificate) {
       return new Promise((resolve, reject) => {
         let ws;
         try {
@@ -92,7 +94,7 @@
         let registered = false;
 
         ws.onopen = () => {
-          ws.send(JSON.stringify({ type: 'register', id, pubkey: pubkeyB64 }));
+          ws.send(JSON.stringify({ type: 'register', id, pubkey: pubkeyB64, certificate }));
         };
 
         ws.onmessage = (ev) => {
