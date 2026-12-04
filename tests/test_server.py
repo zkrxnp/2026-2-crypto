@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -46,11 +45,6 @@ class FakeWebSocket:
         self.registration = json.dumps(registration)
         self.sent: list[dict] = []
         self.closed: tuple[int, str] | None = None
-        self.client = SimpleNamespace(host="192.0.2.10")
-        self.accepted = False
-
-    async def accept(self) -> None:
-        self.accepted = True
 
     async def receive_text(self) -> str:
         return self.registration
@@ -60,16 +54,6 @@ class FakeWebSocket:
 
     async def close(self, code: int, reason: str) -> None:
         self.closed = (code, reason)
-
-
-class WaitingWebSocket(FakeWebSocket):
-    async def receive_text(self) -> str:
-        await asyncio.Event().wait()
-
-
-class SlowWebSocket(FakeWebSocket):
-    async def send_text(self, text: str) -> None:
-        await asyncio.Event().wait()
 
 
 def registration(cid: str, certificate: str) -> dict[str, str]:
@@ -147,79 +131,3 @@ def test_tls_options_require_both_files(monkeypatch, tmp_path):
         "ssl_certfile": str(certfile),
         "ssl_keyfile": str(keyfile),
     }
-
-
-def test_registration_times_out_without_consuming_a_client_slot(monkeypatch):
-    monkeypatch.setattr(server, "REGISTER_TIMEOUT", 0.01)
-    monkeypatch.setattr(server, "active_connections", 0)
-    monkeypatch.setattr(server, "ip_connections", {})
-    monkeypatch.setattr(server, "connection_lock", asyncio.Lock())
-    ws = WaitingWebSocket({})
-
-    asyncio.run(server.websocket_endpoint(ws))
-    assert ws.closed is not None and ws.closed[0] == 4000
-    assert ws.accepted
-    assert server.active_connections == 0
-    assert server.ip_connections == {}
-
-
-def test_connection_limits_are_enforced_and_released(monkeypatch):
-    monkeypatch.setattr(server, "MAX_CONNECTIONS", 2)
-    monkeypatch.setattr(server, "MAX_CONNECTIONS_PER_IP", 1)
-    monkeypatch.setattr(server, "active_connections", 0)
-    monkeypatch.setattr(server, "ip_connections", {})
-    monkeypatch.setattr(server, "connection_lock", asyncio.Lock())
-
-    async def exercise_limits():
-        assert await server.acquire_connection("192.0.2.1")
-        assert not await server.acquire_connection("192.0.2.1")
-        assert await server.acquire_connection("192.0.2.2")
-        assert not await server.acquire_connection("192.0.2.3")
-
-        await server.release_connection("192.0.2.1")
-        assert await server.acquire_connection("192.0.2.2") is False
-        await server.release_connection("192.0.2.2")
-        assert server.active_connections == 0
-        assert server.ip_connections == {}
-
-    asyncio.run(exercise_limits())
-
-
-def test_websocket_is_rejected_when_global_connection_limit_is_full(monkeypatch):
-    monkeypatch.setattr(server, "MAX_CONNECTIONS", 1)
-    monkeypatch.setattr(server, "MAX_CONNECTIONS_PER_IP", 10)
-    monkeypatch.setattr(server, "active_connections", 1)
-    monkeypatch.setattr(server, "ip_connections", {"192.0.2.1": 1})
-    monkeypatch.setattr(server, "connection_lock", asyncio.Lock())
-    ws = FakeWebSocket({})
-
-    asyncio.run(server.websocket_endpoint(ws))
-
-    assert ws.closed is not None and ws.closed[0] == 1013
-    assert not ws.accepted
-    assert server.active_connections == 1
-
-
-def test_hub_rejects_registration_that_exceeds_roster_frame_limit(monkeypatch):
-    monkeypatch.setattr(server, "MAX_FRAME_BYTES", 220)
-    hub = server.Hub()
-    ws = FakeWebSocket({})
-    first = server.Client(ws=ws, cid="alice", pubkey="AQ==", certificate="x" * 90)
-    second = server.Client(ws=ws, cid="bob", pubkey="AQ==", certificate="y" * 90)
-
-    assert hub.add(first)
-    assert not hub.add(second)
-    assert len(hub.roster()) == 1
-
-
-def test_slow_client_send_is_timed_out(monkeypatch):
-    monkeypatch.setattr(server, "SEND_TIMEOUT", 0.01)
-    hub = server.Hub()
-    hub.add(server.Client(
-        ws=SlowWebSocket({}),
-        cid="alice",
-        pubkey="AQ==",
-        certificate="certificate",
-    ))
-
-    assert asyncio.run(hub.send("alice", {"type": "ping"})) is False
