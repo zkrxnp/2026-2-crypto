@@ -25,13 +25,6 @@ MAX_PUBKEY_LEN = 512                # base64 공개키 길이 상한 (P-256 raw 
 MAX_CERTIFICATE_LEN = 16 * 1024     # PEM 인증서 길이 상한
 MAX_CIPHERTEXT_LEN = 64 * 1024      # base64 암호문 길이 상한
 MAX_IV_LEN = 64                     # base64 IV 길이 상한 (12바이트 -> 16자)
-MAX_CONNECTIONS = 256               # 등록 대기 중인 연결 포함
-MAX_CONNECTIONS_PER_IP = 10
-REGISTER_TIMEOUT_SECONDS = 10
-MAX_REGISTRATIONS_PER_IP_PER_MINUTE = 20
-MESSAGE_RATE_PER_SECOND = 10
-MESSAGE_BURST = 30
-SEND_TIMEOUT_SECONDS = 5
 
 NICK_RE = re.compile(r"^[A-Za-z0-9_\-가-힣]{2,20}$")
 B64_RE = re.compile(r"^[A-Za-z0-9+/_\-]+={0,2}$")   # base64 / base64url 모두 허용
@@ -60,10 +53,7 @@ class Client:
     cid: str
     pubkey: str                       # base64 (서버는 '전달'만 하고 쓰지 않는다)
     certificate: str                  # PEM (서버는 신뢰 체인을 검증하지 않고 전달만 한다)
-    source_ip: str = "unknown"
     joined_at: float = field(default_factory=time.time)
-    message_tokens: float = float(MESSAGE_BURST)
-    token_updated_at: float = field(default_factory=time.monotonic)
     # 여러 코루틴이 같은 소켓에 동시에 send 하는 것을 막는다
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -73,54 +63,6 @@ class Hub:
 
     def __init__(self) -> None:
         self._clients: dict[str, Client] = {}
-        self._connection_counts: dict[str, int] = {}
-        self._connection_count = 0
-        self._registration_attempts: dict[str, tuple[float, float]] = {}
-        self._admission_lock = asyncio.Lock()
-
-    async def reserve_connection(self, source_ip: str) -> bool:
-        async with self._admission_lock:
-            if (self._connection_count >= MAX_CONNECTIONS or
-                    self._connection_counts.get(source_ip, 0) >= MAX_CONNECTIONS_PER_IP):
-                return False
-            self._connection_count += 1
-            self._connection_counts[source_ip] = self._connection_counts.get(source_ip, 0) + 1
-            return True
-
-    async def release_connection(self, source_ip: str) -> None:
-        async with self._admission_lock:
-            self._connection_count = max(0, self._connection_count - 1)
-            count = self._connection_counts.get(source_ip, 0) - 1
-            if count > 0:
-                self._connection_counts[source_ip] = count
-            else:
-                self._connection_counts.pop(source_ip, None)
-
-    def allow_registration(self, source_ip: str) -> bool:
-        now = time.monotonic()
-        if len(self._registration_attempts) >= 4096:
-            self._registration_attempts = {
-                ip: state for ip, state in self._registration_attempts.items()
-                if now - state[1] < 120
-            }
-            if len(self._registration_attempts) >= 4096:
-                self._registration_attempts.pop(next(iter(self._registration_attempts)))
-        tokens, updated = self._registration_attempts.get(source_ip, (float(MAX_REGISTRATIONS_PER_IP_PER_MINUTE), now))
-        tokens = min(float(MAX_REGISTRATIONS_PER_IP_PER_MINUTE), tokens + (now - updated) * MAX_REGISTRATIONS_PER_IP_PER_MINUTE / 60)
-        if tokens < 1:
-            self._registration_attempts[source_ip] = (tokens, now)
-            return False
-        self._registration_attempts[source_ip] = (tokens - 1, now)
-        return True
-
-    def allow_message(self, client: Client) -> bool:
-        now = time.monotonic()
-        client.message_tokens = min(float(MESSAGE_BURST), client.message_tokens + (now - client.token_updated_at) * MESSAGE_RATE_PER_SECOND)
-        client.token_updated_at = now
-        if client.message_tokens < 1:
-            return False
-        client.message_tokens -= 1
-        return True
 
     # --- 등록 / 해제 ---------------------------------------------------
 
@@ -151,17 +93,15 @@ class Hub:
             return False
         try:
             async with client.lock:
-                await asyncio.wait_for(
-                    client.ws.send_text(json.dumps(obj, ensure_ascii=False)),
-                    timeout=SEND_TIMEOUT_SECONDS,
-                )
+                await client.ws.send_text(json.dumps(obj, ensure_ascii=False))
             return True
         except Exception:
             return False
 
     async def broadcast(self, obj: dict[str, Any], exclude: str | None = None) -> None:
         targets = [c.cid for c in self._clients.values() if c.cid != exclude]
-        await asyncio.gather(*(self.send(cid, obj) for cid in targets))
+        for cid in targets:
+            await self.send(cid, obj)
 
 
 hub = Hub()
@@ -259,23 +199,12 @@ def preview(b64: str, n: int = 32) -> str:
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
-    source_ip = ws.client.host if ws.client else "unknown"
-    if not await hub.reserve_connection(source_ip):
-        await ws.close(code=1013, reason="연결 한도 초과")
-        return
+    await ws.accept()
     client: Client | None = None
 
     try:
-        await ws.accept()
         # 1) 첫 프레임은 반드시 register
-        if not hub.allow_registration(source_ip):
-            await ws.close(code=1013, reason="등록 요청 한도 초과")
-            return
-        try:
-            client = await asyncio.wait_for(handle_registration(ws, source_ip), timeout=REGISTER_TIMEOUT_SECONDS)
-        except asyncio.TimeoutError:
-            await ws.close(code=4006, reason="등록 시간 초과")
-            return
+        client = await handle_registration(ws)
         if client is None:
             return
 
@@ -286,9 +215,6 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 await reject(ws, "frame too large")
                 continue
             try:
-                if not hub.allow_message(client):
-                    await ws.close(code=1013, reason="메시지 전송 한도 초과")
-                    return
                 msg = json.loads(raw)
                 if not isinstance(msg, dict):
                     raise ProtocolError("JSON 객체가 아닙니다")
@@ -307,14 +233,13 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             hub.remove(client.cid)
             log.info("LEAVE  id=%s  (online=%d)", client.cid, len(hub.roster()))
             await hub.broadcast({"type": "peer_offline", "id": client.cid})
-        await hub.release_connection(source_ip)
 
 
-async def handle_registration(ws: WebSocket, source_ip: str = "unknown") -> Client | None:
+async def handle_registration(ws: WebSocket) -> Client | None:
     """최초 등록: 닉네임 + 공개키 + ID가 결합된 인증서를 받는다."""
     try:
         raw = await ws.receive_text()
-    except (json.JSONDecodeError, WebSocketDisconnect, asyncio.TimeoutError):
+    except (json.JSONDecodeError, WebSocketDisconnect):
         await ws.close(code=4000, reason="register 실패")
         return None
 
@@ -351,7 +276,7 @@ async def handle_registration(ws: WebSocket, source_ip: str = "unknown") -> Clie
         await ws.close(code=4004, reason=str(e))
         return None
 
-    client = Client(ws=ws, cid=cid, pubkey=pubkey, certificate=certificate, source_ip=source_ip)
+    client = Client(ws=ws, cid=cid, pubkey=pubkey, certificate=certificate)
     hub.add(client)
 
     # 본인에게: 등록 완료 + 현재 접속자 명단(공개키 포함)
@@ -478,11 +403,4 @@ def tls_options_from_env() -> dict[str, str]:
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(
-        app,
-        host="0.0.0.0",
-        port=8000,
-        ws_max_size=MAX_FRAME_BYTES,
-        ws_max_queue=16,
-        **tls_options_from_env(),
-    )
+    uvicorn.run(app, host="0.0.0.0", port=8000, **tls_options_from_env())
