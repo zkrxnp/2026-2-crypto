@@ -26,19 +26,30 @@ MAX_CERTIFICATE_LEN = 16 * 1024     # PEM 인증서 길이 상한
 MAX_CIPHERTEXT_LEN = 64 * 1024      # base64 암호문 길이 상한
 MAX_IV_LEN = 64                     # base64 IV 길이 상한 (12바이트 -> 16자)
 
-NICK_RE = re.compile(r"^[A-Za-z0-9_\-가-힣]{2,20}$")
+REGISTER_TIMEOUT = 10
+SEND_TIMEOUT = 5
+MAX_CONNECTIONS = 200
+MAX_CONNECTIONS_PER_IP = 10
+MAX_CLIENTS = 200
+
+active_connections = 0
+ip_connections: dict[str, int] = {}
+connection_lock = asyncio.Lock()
+
+NICK_RE = re.compile(r"^[A-Za-z0-9_\-가-힣]{2,20}$") #닉네임 영어 혹은 숫자, 언더바(_), 한글 2자 이상 20자 이하
 B64_RE = re.compile(r"^[A-Za-z0-9+/_\-]+={0,2}$")   # base64 / base64url 모두 허용
-CERTIFICATE_ID_URI_PREFIX = "urn:e2ee-chat:user:"
+CERTIFICATE_ID_URI_PREFIX = "urn:e2ee-chat:user:" # 인증서 틀. 뒤에 user id가 붙음
 
-# relay 봉투에서 허용되는 필드. 이 집합 밖의 키가 하나라도 있으면 거부한다.
-ENVELOPE_REQUIRED = {"ciphertext", "iv"}
-ENVELOPE_OPTIONAL = {"seq"}
-ENVELOPE_ALLOWED = ENVELOPE_REQUIRED | ENVELOPE_OPTIONAL
+# 암호화된 메시지 주고받을 때 필요 데이터 정리 항목을 정의
+ENVELOPE_REQUIRED = {"ciphertext", "iv"} # 암호화 메시지, 초기화 벡터
+ENVELOPE_OPTIONAL = {"seq"} # 메시지 순서 번호
+ENVELOPE_ALLOWED = ENVELOPE_REQUIRED | ENVELOPE_OPTIONAL # 위 세 항목을 하나의 집합으로 정리
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-5s | %(message)s",
-    datefmt="%H:%M:%S",
+# 프로그램 로그 기록
+logging.basicConfig( # 로그를 어떤 형식으로 출력할지 설정
+    level=logging.INFO, # 출력 로그 수준
+    format="%(asctime)s | %(levelname)-5s | %(message)s", # 로그 출력 형식
+    datefmt="%H:%M:%S", # 시간은 시:분:초 형식
 )
 log = logging.getLogger("e2ee-relay")
 
@@ -51,8 +62,8 @@ log = logging.getLogger("e2ee-relay")
 class Client:
     ws: WebSocket
     cid: str
-    pubkey: str                       # base64 (서버는 '전달'만 하고 쓰지 않는다)
-    certificate: str                  # PEM (서버는 신뢰 체인을 검증하지 않고 전달만 한다)
+    pubkey: str # base64 (서버는 '전달'만 하고 쓰지 않는다)
+    certificate: str # PEM (서버는 신뢰 체인을 검증하지 않고 전달만 한다)
     joined_at: float = field(default_factory=time.time)
     # 여러 코루틴이 같은 소켓에 동시에 send 하는 것을 막는다
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -66,8 +77,24 @@ class Hub:
 
     # --- 등록 / 해제 ---------------------------------------------------
 
-    def add(self, client: Client) -> None:
+    def add(self, client: Client) -> bool:
+        if len(self._clients) >= MAX_CLIENTS:
+            return False
+
+        prospective_roster = self.roster() + [{
+            "id": client.cid,
+            "pubkey": client.pubkey,
+            "certificate": client.certificate,
+        }]
+        roster_frame = json.dumps(
+            {"type": "users", "users": prospective_roster},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        if len(roster_frame) > MAX_FRAME_BYTES:
+            return False
+
         self._clients[client.cid] = client
+        return True
 
     def remove(self, cid: str) -> None:
         self._clients.pop(cid, None)
@@ -93,18 +120,47 @@ class Hub:
             return False
         try:
             async with client.lock:
-                await client.ws.send_text(json.dumps(obj, ensure_ascii=False))
+                await asyncio.wait_for(
+                    client.ws.send_text(json.dumps(obj, ensure_ascii=False)),
+                    timeout=SEND_TIMEOUT,
+                )
             return True
         except Exception:
             return False
 
     async def broadcast(self, obj: dict[str, Any], exclude: str | None = None) -> None:
         targets = [c.cid for c in self._clients.values() if c.cid != exclude]
-        for cid in targets:
-            await self.send(cid, obj)
+        await asyncio.gather(*(self.send(cid, obj) for cid in targets))
 
 
 hub = Hub()
+
+async def acquire_connection(ip: str) -> bool:
+    global active_connections
+
+    async with connection_lock:
+        if active_connections >= MAX_CONNECTIONS:
+            return False
+
+        if ip_connections.get(ip, 0) >= MAX_CONNECTIONS_PER_IP:
+            return False
+
+        active_connections += 1
+        ip_connections[ip] = ip_connections.get(ip, 0) + 1
+        return True
+
+
+async def release_connection(ip: str) -> None:
+    global active_connections
+
+    async with connection_lock:
+        active_connections -= 1
+        ip_connections[ip] -= 1
+
+        if ip_connections[ip] == 0:
+            del ip_connections[ip]
+
+
 app = FastAPI(title="E2EE Chat Relay", version="1.0")
 
 
@@ -196,51 +252,75 @@ def preview(b64: str, n: int = 32) -> str:
 # --------------------------------------------------------------------------
 # WebSocket 엔드포인트
 # --------------------------------------------------------------------------
-
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
-    await ws.accept()
+    ip = ws.client.host if ws.client else "unknown"
+
+    if not await acquire_connection(ip):
+        await ws.close(code=1013, reason="connection limit exceeded")
+        return
+
     client: Client | None = None
 
     try:
-        # 1) 첫 프레임은 반드시 register
+        await ws.accept()
+
         client = await handle_registration(ws)
         if client is None:
             return
 
-        # 2) 메인 루프
         while True:
             raw = await ws.receive_text()
+
             if len(raw.encode("utf-8")) > MAX_FRAME_BYTES:
                 await reject(ws, "frame too large")
                 continue
+
             try:
                 msg = json.loads(raw)
+
                 if not isinstance(msg, dict):
                     raise ProtocolError("JSON 객체가 아닙니다")
+
                 await dispatch(client, msg)
+
             except json.JSONDecodeError:
                 await reject(ws, "JSON 파싱 실패")
+
             except ProtocolError as e:
                 await reject(ws, str(e))
 
     except WebSocketDisconnect:
         pass
-    except Exception as e:  # noqa: BLE001
+
+    except Exception as e:
         log.warning("unexpected error: %s", type(e).__name__)
+
     finally:
         if client is not None:
             hub.remove(client.cid)
-            log.info("LEAVE  id=%s  (online=%d)", client.cid, len(hub.roster()))
+            log.info(
+                "LEAVE  id=%s  (online=%d)",
+                client.cid,
+                len(hub.roster())
+            )
+
+        await release_connection(ip)
+        if client is not None:
             await hub.broadcast({"type": "peer_offline", "id": client.cid})
 
 
 async def handle_registration(ws: WebSocket) -> Client | None:
     """최초 등록: 닉네임 + 공개키 + ID가 결합된 인증서를 받는다."""
     try:
-        raw = await ws.receive_text()
-    except (json.JSONDecodeError, WebSocketDisconnect):
-        await ws.close(code=4000, reason="register 실패")
+        raw = await asyncio.wait_for(
+            ws.receive_text(),
+            timeout=REGISTER_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        await ws.close(code=4000, reason="register timeout")
+        return None
+    except WebSocketDisconnect:
         return None
 
     if len(raw.encode("utf-8")) > MAX_FRAME_BYTES:
@@ -277,7 +357,10 @@ async def handle_registration(ws: WebSocket) -> Client | None:
         return None
 
     client = Client(ws=ws, cid=cid, pubkey=pubkey, certificate=certificate)
-    hub.add(client)
+
+    if not hub.add(client):
+        await ws.close(code=1013, reason="server full")
+        return None
 
     # 본인에게: 등록 완료 + 현재 접속자 명단(공개키 포함)
     await hub.send(cid, {
