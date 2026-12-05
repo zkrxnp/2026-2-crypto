@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; connect-src ws: wss:; base-uri 'none'; form-action 'none'">
+  <title>E2EE 채팅</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- 접속 화면 -->
+  <section id="login-view" class="login">
+    <form id="login-form" class="login-card" autocomplete="off" novalidate>
+      <h1>E2EE 채팅</h1>
+      <p class="muted">상대와 안전 번호를 확인한 뒤 브라우저에서 암호화한 메시지를 보냅니다.</p>
+
+      <label for="nickname">닉네임</label>
+      <input id="nickname" name="nickname" maxlength="20" placeholder="2~20자, 한글/영문/숫자/_/-" required>
+
+      <label for="server-url">서버 주소</label>
+      <input id="server-url" name="server-url" spellcheck="false" required>
+
+      <label for="certificate">내 공개 인증서 (.pem / .crt)</label>
+      <input id="certificate" type="file" accept=".pem,.crt" aria-describedby="certificate-help" required>
+      <small id="certificate-help" class="muted">등록할 닉네임의 공개 인증서 파일을 선택하세요.</small>
+
+      <label for="auth-mode">상대 확인 방식</label>
+      <select id="auth-mode">
+        <option value="manual">안전 번호 직접 비교</option>
+        <option value="certificate">신뢰 목록과 인증서 서명</option>
+      </select>
+      <div id="identity-files" hidden>
+        <label for="signing-key">서명 개인키 (.pem)</label>
+        <input id="signing-key" type="file" accept=".pem,.key">
+        <label for="trust-list">별도 전달받은 신뢰 목록 (.json)</label>
+        <input id="trust-list" type="file" accept=".json">
+      </div>
+
+      <button id="login-button" type="submit">접속</button>
+      <p id="login-error" class="error" role="alert"></p>
+      <button id="login-history-button" type="button" class="secondary">저장된 대화 열기</button>
+    </form>
+  </section>
+
+  <!-- 채팅 화면 -->
+  <section id="chat-view" class="chat" hidden>
+    <aside class="sidebar">
+      <div class="me">
+        <div class="me-name" id="me-name"></div>
+        <div class="me-status"><span id="conn-dot" class="dot"></span><span id="conn-text"></span></div>
+      </div>
+
+      <h2>접속자</h2>
+      <ul id="peer-list" class="peer-list"></ul>
+      <p id="peer-empty" class="muted small">다른 접속자를 기다리는 중…</p>
+
+      <details class="tools" id="tools">
+        <summary>보안 검증 도구</summary>
+        <label for="tamper-mode">다음 메시지 1건 변조</label>
+        <select id="tamper-mode">
+          <option value="none">변조 안 함</option>
+          <option value="ciphertext">암호문 1비트 뒤집기</option>
+          <option value="tag">인증 태그 1비트 뒤집기</option>
+          <option value="iv">IV(nonce) 1비트 뒤집기</option>
+          <option value="seq">seq 값 바꾸기 (AAD 변조)</option>
+        </select>
+        <button id="replay-button" type="button" class="secondary">마지막 메시지 그대로 재전송</button>
+        <p class="muted small">변조는 암호화가 끝난 뒤 서버로 보내기 직전에 적용됩니다. 전송 구간에서 누군가 값을 바꾼 상황을 흉내 냅니다.</p>
+        <label for="my-pubkey">내 공개키 (서버가 아는 값)</label>
+        <textarea id="my-pubkey" rows="3" readonly></textarea>
+      </details>
+
+      <button id="chat-history-button" type="button" class="secondary">저장된 대화 열기</button>
+      <button id="logout-button" type="button" class="secondary">나가기</button>
+    </aside>
+
+    <main class="conversation">
+      <div id="banner" class="banner" hidden></div>
+
+      <header id="conv-header" class="conv-header" hidden>
+        <div class="conv-title">
+          <span id="conv-name"></span>
+          <span id="conv-state" class="badge"></span>
+        </div>
+        <button id="save-history-button" type="button" class="secondary" disabled>대화 저장</button>
+        <div id="safety" class="safety" hidden>
+          <span class="muted small">내 화면의 안전 번호</span>
+          <code id="safety-number"></code>
+          <form id="safety-form" class="safety-form" autocomplete="off" hidden>
+            <p id="safety-help" class="muted small">직접 만나거나 이미 신뢰하는 통화로 상대 화면의 번호를 확인하세요. 각자 확인을 마쳐야 하며, 확인 전에 받은 메시지는 폐기됩니다.</p>
+            <label for="peer-safety-number" class="small">상대 화면의 안전 번호</label>
+            <div class="safety-controls">
+              <input id="peer-safety-number" inputmode="numeric" maxlength="40" spellcheck="false"
+                     aria-describedby="safety-help safety-error" required>
+              <button id="verify-safety-button" type="submit">확인</button>
+            </div>
+            <p id="safety-error" class="error small" role="alert"></p>
+          </form>
+        </div>
+      </header>
+
+      <div id="placeholder" class="placeholder muted">왼쪽에서 대화할 상대를 고르세요.</div>
+      <ol id="messages" class="messages" hidden></ol>
+
+      <form id="send-form" class="send-form" hidden>
+        <textarea id="message-input" rows="2" maxlength="2000" placeholder="메시지 입력 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+        <button id="send-button" type="submit">전송</button>
+      </form>
+    </main>
+  </section>
+
+  <dialog id="history-dialog" class="history-dialog" aria-labelledby="history-title">
+    <header class="history-header">
+      <h2 id="history-title">대화 기록</h2>
+      <button id="history-close" class="secondary" type="button">닫기</button>
+    </header>
+    <form id="history-form" class="history-form" autocomplete="off" novalidate>
+      <p id="history-save-help" class="small muted" hidden>최근 메시지 100개까지 이 브라우저에 저장합니다. 이 기록에는 별도의 암호를 사용하세요.</p>
+      <div id="history-choose">
+        <label for="history-record">저장된 기록</label>
+        <select id="history-record"></select>
+      </div>
+      <label for="history-password">기록 암호 (15~128자)</label>
+      <input id="history-password" type="password" maxlength="128" autocomplete="off" required>
+      <div id="history-confirm-field" hidden>
+        <label for="history-confirm">기록 암호 확인</label>
+        <input id="history-confirm" type="password" maxlength="128" autocomplete="off">
+      </div>
+      <div class="history-actions">
+        <button id="history-submit" type="submit">열기</button>
+        <button id="history-delete" class="secondary" type="button">기록 삭제</button>
+      </div>
+    </form>
+    <p id="history-status" class="small" role="status"></p>
+    <div id="history-preview" class="history-preview" hidden></div>
+  </dialog>
+
+  <script src="crypto.js"></script>
+  <script src="peer-auth.js"></script>
+  <script src="history.js"></script>
+  <script src="relay.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
